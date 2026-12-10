@@ -28,7 +28,18 @@ class MujocoServerManaged(MujocoServer):
         show_viewer_ui: bool,
         camera_hz: float,
         cameras_to_use: list[StretchCameras],
-    ):
+    ) -> None:
+        """
+        Set up camera rendering on a camera thread, then run the managed viewer.
+
+        Args:
+            show_viewer_ui: Whether to show the viewer's side panels.
+            camera_hz: Rate to render the cameras at.
+            cameras_to_use: The cameras to render for each robot.
+
+        Returns:
+            None.
+        """
         # We're using the managed viewer, and don't have access to the UI thread, so use the camera thread to manage camera rendering:
         self.set_camera_manager(
             use_camera_thread=True,
@@ -36,6 +47,8 @@ class MujocoServerManaged(MujocoServer):
             camera_hz=camera_hz,
             cameras_to_use=cameras_to_use,
         )
+        # Must happen before the viewer opens its window, see there.
+        self.camera_manager.create_renderers_for_all_robots()
 
         self._run_ui_simulation(show_viewer_ui)
 

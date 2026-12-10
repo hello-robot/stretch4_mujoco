@@ -8,7 +8,7 @@ import signal
 import sys
 import threading
 import time
-from typing import Self
+from typing import Callable, Self
 
 import click
 import numpy as np
@@ -31,6 +31,9 @@ from stretch4_mujoco.datamodels.status_command import (
 )
 import stretch4_mujoco.utils as utils
 from stretch4_mujoco.utils import require_connection, block_until_check_succeeds
+
+DATA_REQUEST_TIMEOUT_S = 30.0
+"""How long the first pull of a kind of data waits for the sim to produce it, in wall seconds."""
 
 
 class StretchMujocoSimulator:
@@ -99,6 +102,9 @@ class StretchMujocoSimulator:
         self._additional_robot_proxies: list[MujocoServerProxies] = []
         self._robot_handles: dict[int, "StretchMujocoSimulator"] = {}
 
+        # The kinds of data this handle has asked the sim for, see `_request_data()`.
+        self._requested_kinds: set[str] = set()
+
         # Per handle, so two robots' `wait_while_is_moving()` calls don't share history.
         self._last_movement_positions: dict[Actuators, float | tuple[float, float, float]] = {}
 
@@ -127,20 +133,20 @@ class StretchMujocoSimulator:
         The number of robots in the simulated scene.
 
         Returns:
-            1 plus the number of additional robots the simulator was built with.
+            1 plus the number of additional robots, attached from poses or
+            already in a prebuilt model.
         """
-        return 1 + len(self._additional_robot_poses)
+        return 1 + len(self._additional_robot_proxies)
 
     def get_robot(self, index: int) -> Self:
         """
         Get the handle that controls one robot in the scene.
 
         Robot 0 is this simulator itself. Every other robot gets a handle of the
-        same class that shares this simulator's Mujoco process, so its joint,
-        base, keyframe, status and LED commands work exactly as they do on
-        robot 0. Camera, sensor and lidar data are only rendered for robot 0, so
-        those calls raise NotImplementedError on the other handles. Stopping any
-        handle stops the whole simulation.
+        same class that shares this simulator's Mujoco process, so everything
+        works on it as on robot 0: joint, base, keyframe and LED commands, status,
+        and its own camera, sensor and lidar data. Stopping any handle stops the
+        whole simulation.
 
         Args:
             index: The robot, from 0 to `num_robots - 1`.
@@ -182,27 +188,45 @@ class StretchMujocoSimulator:
         handle.data_proxies = self._additional_robot_proxies[index - 1]
         handle._command_lock = Lock()
         handle._robot_handles = {}
+        handle._requested_kinds = set()
         handle._last_movement_positions = {}
         handle._init_subsystems()
         return handle
 
-    def _require_robot_0(self, feature: str) -> None:
+    def _request_data(self, kind: str, is_ready: Callable[[], bool]) -> None:
         """
-        Refuse a call that only robot 0 supports.
+        Ask the sim process for one kind of data, and wait for it the first time.
+
+        The sim only renders a robot's cameras, or reads and ray casts its
+        sensors, once its client has asked for them. The first pull of each kind
+        therefore waits until the sim has produced that data once, so it never
+        returns an empty frame; later pulls return at once.
 
         Args:
-            feature: What was asked for, for the error message.
+            kind: One of `MujocoServerProxies.DATA_KINDS`.
+            is_ready: Whether the data has arrived.
 
         Returns:
-            None.
-
-        Raises:
-            NotImplementedError: If this handle is not robot 0.
+            None. Also returns if the sim stops, or after
+            `DATA_REQUEST_TIMEOUT_S` with a warning.
         """
-        if self.robot_index != 0:
-            raise NotImplementedError(
-                f"{feature} is only simulated for robot 0, not robot {self.robot_index}."
-            )
+        if kind in self._requested_kinds:
+            return
+        self._requested_kinds.add(kind)
+        self.data_proxies.request(kind)
+
+        deadline = time.perf_counter() + DATA_REQUEST_TIMEOUT_S
+        while not is_ready():
+            if not self.is_running():
+                return
+            if time.perf_counter() > deadline:
+                click.secho(
+                    f"Robot {self.robot_index}'s {kind} data has not arrived after "
+                    f"{DATA_REQUEST_TIMEOUT_S:.0f}s; returning what there is.",
+                    fg="yellow",
+                )
+                return
+            time.sleep(0.01)
 
     @staticmethod
     def get_scene_xml_path() -> str:
@@ -269,8 +293,9 @@ class StretchMujocoSimulator:
                 tracking camera overrides. Ignored if viewer_track_body is set.
 
         Returns:
-            None. Returns once the first status and camera frame arrive and the
-            robot is homed, or early if the Mujoco process exits.
+            None. Returns once every robot's first status arrives and every robot
+            is homed, or early if the Mujoco process exits. Cameras and sensors
+            are not rendered until first pulled, see `_request_data()`.
         """
         if self._primary is not None:
             raise RuntimeError(
@@ -326,10 +351,7 @@ class StretchMujocoSimulator:
         # only report the wait once a second.
         last_waiting_message = time.perf_counter()
         robots = [self.get_robot(index) for index in range(self.num_robots)]
-        while (
-            any(robot.pull_status().time == 0 for robot in robots)
-            or self.pull_camera_data().time == 0
-        ):
+        while any(robot.pull_status().time == 0 for robot in robots):
             time.sleep(0.05)
             if time.perf_counter() - last_waiting_message >= 1.0:
                 last_waiting_message = time.perf_counter()
@@ -396,7 +418,8 @@ class StretchMujocoSimulator:
 
         # The sim process has exited, so any camera frame segment still around
         # was leaked by a crash.
-        self.data_proxies.close_camera_frames(unlink_leftovers=True)
+        for proxies in [self.data_proxies, *self._additional_robot_proxies]:
+            proxies.close_camera_frames(unlink_leftovers=True)
 
         # We're going to try to wait for threads to end. They might not gracefully stop before hitting an exception. Race conditions are rampant.
         # For example, the main thread or a thread may not be checking `sim.is_running()` and is oblivious that it should stop. Nothing we can do to stop it except sigkill.
@@ -902,29 +925,29 @@ class StretchMujocoSimulator:
     @require_connection
     def pull_camera_data(self) -> StatusStretchCameras:
         """
-        Pull camera data from the simulator and return as a StatusStretchCameras.
+        Pull this robot's camera data from the simulator and return as a StatusStretchCameras.
+
+        The robot's cameras are only rendered once this has been called, so the
+        first call waits for the first frames, see `_request_data()`.
 
         Returns:
             The latest camera frames.
-
-        Raises:
-            NotImplementedError: On a handle other than robot 0's.
         """
-        self._require_robot_0("Camera data")
+        self._request_data("cameras", lambda: self.data_proxies.get_cameras().time > 0)
         return self.data_proxies.get_cameras()
 
     @require_connection
     def pull_sensor_data(self) -> StatusStretchSensors:
         """
-        Pull sensor data from the simulator and return as a StatusStretchSensors.
+        Pull this robot's sensor data from the simulator and return as a StatusStretchSensors.
+
+        The robot's sensors are only read once this has been called, so the
+        first call waits for the first reading, see `_request_data()`.
 
         Returns:
             The latest sensor readings.
-
-        Raises:
-            NotImplementedError: On a handle other than robot 0's.
         """
-        self._require_robot_0("Sensor data")
+        self._request_data("sensors", lambda: self.data_proxies.get_sensors().time > 0)
         return self.data_proxies.get_sensors()
 
     @require_connection

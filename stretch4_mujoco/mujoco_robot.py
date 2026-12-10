@@ -15,6 +15,7 @@ for a single-robot scene every name is exactly what it was before.
 import time
 from typing import TYPE_CHECKING
 
+import click
 import mujoco
 import mujoco._enums
 import mujoco._functions
@@ -524,6 +525,9 @@ class MujocoRobot:
             if self._is_own_actuator(actuator_id)
         }
 
+        # Keyframes this robot fell back to robot 0's for, see `_keyframe_targets()`.
+        self._warned_keyframe_fallbacks: set[str] = set()
+
         # Stretch 4's head LED rings share one material, so recolouring it
         # drives both. Models without the rings (Stretch 3, bare scenes) just
         # leave this at -1 and the LED commands become no-ops.
@@ -779,25 +783,57 @@ class MujocoRobot:
         profile.max_vel = min(abs(vel), ceiling_vel) if vel else default_vel
         profile.max_accel = min(abs(accel), ceiling_accel) if accel else default_accel
 
+    def _keyframe_targets(self, name: str) -> dict[int, float]:
+        """
+        Read this robot's ctrl targets from a keyframe.
+
+        Uses the robot's own keyframe, "{prefix}{name}", which `attach_robot()`
+        gives every attached robot. A model built some other way may only have
+        robot 0's keyframe, whose columns for this robot are zero-padded; then
+        each actuator reads robot 0's actuator of the same name instead.
+
+        Args:
+            name: The keyframe, e.g. "home" or "stow", without the prefix.
+
+        Returns:
+            The target ctrl of each of this robot's actuators, keyed by actuator id.
+
+        Raises:
+            KeyError: If neither this robot nor robot 0 has the keyframe.
+        """
+        own_key = self.name(name)
+        if mujoco.mj_name2id(self.mjmodel, mujoco.mjtObj.mjOBJ_KEY, own_key) != -1:
+            ctrl = self.mjmodel.keyframe(own_key).ctrl
+            return {i: float(ctrl[i]) for i in self.actuator_base_names}
+
+        if mujoco.mj_name2id(self.mjmodel, mujoco.mjtObj.mjOBJ_KEY, name) == -1:
+            raise KeyError(f"The model has no keyframe '{own_key}' or '{name}'.")
+        if name not in self._warned_keyframe_fallbacks:
+            self._warned_keyframe_fallbacks.add(name)
+            click.secho(
+                f"Robot {self.index} has no '{own_key}' keyframe; using robot 0's '{name}'.",
+                fg="yellow",
+            )
+        ctrl = self.mjmodel.keyframe(name).ctrl
+        targets = {}
+        for i, actuator_name in self.actuator_base_names.items():
+            column = mujoco.mj_name2id(self.mjmodel, mujoco.mjtObj.mjOBJ_ACTUATOR, actuator_name)
+            targets[i] = float(ctrl[column if column != -1 else i])
+        return targets
+
     def _apply_keyframe(self, name: str) -> None:
         """
         Pose this robot at a keyframe, rate limited like any other move.
 
-        Keyframes are written for robot 0, and an attached robot's columns in
-        them are zero-padded (see `write_attachable_robot_xml()`), so each of
-        this robot's actuators reads the column of robot 0's actuator of the
-        same name.
-
         Args:
-            name: The keyframe, e.g. "home" or "stow".
+            name: The keyframe, e.g. "home" or "stow", without the robot's prefix.
 
         Returns:
             None.
         """
-        ctrl = self.mjmodel.keyframe(name).ctrl
+        targets = self._keyframe_targets(name)
         for i, actuator_name in self.actuator_base_names.items():
-            column = mujoco.mj_name2id(self.mjmodel, mujoco.mjtObj.mjOBJ_ACTUATOR, actuator_name)
-            target = float(ctrl[column if column != -1 else i])
+            target = targets[i]
             profile = self.joint_profiles.get(actuator_name) if actuator_name else None
             if actuator_name:
                 self._note_command(actuator_name)
