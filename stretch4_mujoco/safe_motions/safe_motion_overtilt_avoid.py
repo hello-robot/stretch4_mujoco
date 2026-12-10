@@ -9,7 +9,7 @@ from stretch4_mujoco.enums.actuators import Actuators
 from stretch4_mujoco.safe_motions.safe_motion import SafeMotion
 
 if TYPE_CHECKING:
-    from stretch4_mujoco.mujoco_server import MujocoServer
+    from stretch4_mujoco.mujoco_robot import MujocoRobot
     from stretch4_mujoco.safe_motions.motion_overrides import MotionOverrides
 
 SAFETY_ACTUATORS = (Actuators.lift, Actuators.arm)
@@ -36,10 +36,17 @@ class SafeMotionOvertiltAvoid(SafeMotion):
     `gravity_tilt_release_deg`.
     """
 
-    def __init__(self, mujoco_server: "MujocoServer", overrides: "MotionOverrides"):
+    def __init__(self, robot: "MujocoRobot", overrides: "MotionOverrides"):
+        """
+        Bind a safe motion to the robot it guards.
+
+        Args:
+            robot: The robot whose motion this restricts.
+            overrides: The override actions shared by the robot's safe motions.
+        """
         super().__init__(
             name="safe_motion_overtilt_avoid",
-            mujoco_server=mujoco_server,
+            robot=robot,
             overrides=overrides,
         )
         self.status = {"in_overtilt": False, "gravity_tilt": 0.0}
@@ -57,7 +64,7 @@ class SafeMotionOvertiltAvoid(SafeMotion):
         was_in_overtilt = self.status["in_overtilt"]
 
         tilt_rad = utils.site_gravity_tilt(
-            self.mujoco_server.mjmodel, self.mujoco_server.mjdata
+            self.robot.mjmodel, self.robot.mjdata, site_name=self.robot.name("imu")
         )
         self.status["gravity_tilt"] = tilt_rad
 

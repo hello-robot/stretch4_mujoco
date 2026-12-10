@@ -6,7 +6,7 @@ import numpy as np
 from stretch4_mujoco.enums.actuators import Actuators
 
 if TYPE_CHECKING:
-    from stretch4_mujoco.mujoco_server import MujocoServer
+    from stretch4_mujoco.mujoco_robot import MujocoRobot
 
 WHEEL_ACTUATORS = (
     Actuators.left_wheel_vel,
@@ -26,14 +26,20 @@ class MotionOverrides:
     needed it held.
     """
 
-    def __init__(self, mujoco_server: "MujocoServer"):
-        self.mujoco_server = mujoco_server
+    def __init__(self, robot: "MujocoRobot"):
+        """
+        Find the robot's wheel actuators, for freewheeling its base.
+
+        Args:
+            robot: The robot whose actuators are overridden.
+        """
+        self.robot = robot
 
         self._wheel_actuator_ids = [
             actuator_id
             for actuator_id in (
                 mujoco.mj_name2id(
-                    mujoco_server.mjmodel, mujoco.mjtObj.mjOBJ_ACTUATOR, wheel.name
+                    robot.mjmodel, mujoco.mjtObj.mjOBJ_ACTUATOR, robot.name(wheel.name)
                 )
                 for wheel in WHEEL_ACTUATORS
             )
@@ -73,7 +79,7 @@ class MotionOverrides:
             return
         self._freewheel_owners.add(owner)
 
-        mjmodel = self.mujoco_server.mjmodel
+        mjmodel = self.robot.mjmodel
         if self._wheel_forcerange is None:
             self._wheel_forcerange = mjmodel.actuator_forcerange[
                 self._wheel_actuator_ids
@@ -85,13 +91,13 @@ class MotionOverrides:
         mjmodel.actuator_forcerange[self._wheel_actuator_ids] = 0.0
         mjmodel.actuator_forcelimited[self._wheel_actuator_ids] = 1
 
-        base_controller = self.mujoco_server.base_controller
+        base_controller = self.robot.base_controller
         if clear_commands:
             base_controller._clear_command(is_stop_motion=False)
             for profile in self._wheel_profiles():
                 profile.set_target_velocity(0.0)
         for actuator_id in self._wheel_actuator_ids:
-            self.mujoco_server.mjdata.ctrl[actuator_id] = 0.0
+            self.robot.mjdata.ctrl[actuator_id] = 0.0
 
     def release_base(self, owner: str) -> None:
         """Give the wheels their torque back, once nobody still wants them cut."""
@@ -99,7 +105,7 @@ class MotionOverrides:
         if self._freewheel_owners or self._wheel_forcerange is None:
             return
 
-        mjmodel = self.mujoco_server.mjmodel
+        mjmodel = self.robot.mjmodel
         mjmodel.actuator_forcerange[self._wheel_actuator_ids] = self._wheel_forcerange
         mjmodel.actuator_forcelimited[self._wheel_actuator_ids] = self._wheel_forcelimited
         self._wheel_forcerange = None
@@ -107,10 +113,10 @@ class MotionOverrides:
 
         # Re-seed the wheel profiles off the wheels as they actually sit now;
         # they coasted while the base was freewheeling.
-        self.mujoco_server.base_controller.profiles_initialized = False
+        self.robot.base_controller.profiles_initialized = False
 
     def _wheel_profiles(self):
-        base_controller = self.mujoco_server.base_controller
+        base_controller = self.robot.base_controller
         return (
             base_controller.left_wheel_profile,
             base_controller.right_wheel_profile,
@@ -131,18 +137,18 @@ class MotionOverrides:
         `push_command()` wrote earlier this cycle. Call it every control cycle
         for as long as the hold should last.
         """
-        profile = self.mujoco_server.joint_profiles.get(actuator_name)
+        profile = self.robot.joint_profiles.get(actuator_name)
         if profile is None:
             return
         self._hold_owners.setdefault(actuator_name, set()).add(owner)
 
         held = self._held_positions.get(actuator_name)
         if held is None:
-            held = self.mujoco_server._measured_position(actuator_name)
+            held = self.robot._measured_position(actuator_name)
             self._held_positions[actuator_name] = held
         profile.set_position(held)
 
-        self.mujoco_server.mjdata.actuator(actuator_name).ctrl = held
+        self.robot.actuator(actuator_name).ctrl = held
 
     def release_joint(self, actuator_name: str, owner: str) -> None:
         """Let one joint move again, once nobody still wants it held."""

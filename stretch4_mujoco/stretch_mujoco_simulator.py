@@ -1,4 +1,5 @@
 import atexit
+import copy
 from multiprocessing import Lock, Manager, Process
 
 import multiprocessing
@@ -7,6 +8,7 @@ import signal
 import sys
 import threading
 import time
+from typing import Self
 
 import click
 import numpy as np
@@ -20,6 +22,7 @@ from stretch4_mujoco.enums.stretch_cameras import StretchCameras
 from stretch4_mujoco.mujoco_server import MujocoServer, MujocoServerProxies
 from stretch4_mujoco.mujoco_server_managed import MujocoServerManaged
 from stretch4_mujoco.mujoco_server_passive import MujocoServerPassive
+from stretch4_mujoco.multi_robot import RobotPose
 from stretch4_mujoco.datamodels.status_command import (
     CommandBaseVelocity,
     CommandCoordinateFrameArrowsViz,
@@ -53,6 +56,20 @@ class StretchMujocoSimulator:
         start_rotation_quat: list | None = None,
         tool_name: str | None = None,
     ) -> None:
+        """
+        Set up the simulator handle and the proxies it talks to the Mujoco process through.
+
+        Nothing is simulated until `start()` is called.
+
+        Args:
+            scene_xml_path: Path to the scene XML, or None for the default scene.
+            model: A prebuilt model to simulate instead of `scene_xml_path`.
+            camera_hz: Rate to render the cameras at.
+            cameras_to_use: The cameras to render.
+            start_translation: Spawn translation of the robot, or None to keep the scene's.
+            start_rotation_quat: Spawn orientation of the robot, or None to keep the scene's.
+            tool_name: The URDF tool to build the robot with, or None for the default.
+        """
         self.scene_xml_path = scene_xml_path
         self.model = model
         self.camera_hz = camera_hz
@@ -73,15 +90,119 @@ class StretchMujocoSimulator:
 
         self._command_lock = Lock()
 
+        # Which robot in the scene this handle drives. Robot 0 is the scene's own
+        # robot and owns the Mujoco process; the others are handles from
+        # `get_robot()` that share it, see `_make_robot_handle()`.
+        self.robot_index = 0
+        self._primary: "StretchMujocoSimulator | None" = None
+        self._additional_robot_poses: list[RobotPose] = []
+        self._additional_robot_proxies: list[MujocoServerProxies] = []
+        self._robot_handles: dict[int, "StretchMujocoSimulator"] = {}
+
+        # Per handle, so two robots' `wait_while_is_moving()` calls don't share history.
+        self._last_movement_positions: dict[Actuators, float | tuple[float, float, float]] = {}
+
+        self._init_subsystems()
+
+    def _init_subsystems(self) -> None:
+        """
+        Create the subsystem objects (base, arm, lift, ...) that command this handle's robot.
+
+        Returns:
+            None.
+        """
         self.base = BaseSubsystem(self)
         self.omnibase = self.base
         self.arm = JointSubsystem(self, 'arm', Actuators.arm)
         self.lift = JointSubsystem(self, 'lift', Actuators.lift)
         self.end_of_arm = EndOfArmSubsystem(self)
-        
+
         # Stretch 4 does not have head
         if self.__class__.__name__ != "Stretch4MujocoSimulator":
             self.head = HeadSubsystem(self)
+
+    @property
+    def num_robots(self) -> int:
+        """
+        The number of robots in the simulated scene.
+
+        Returns:
+            1 plus the number of additional robots the simulator was built with.
+        """
+        return 1 + len(self._additional_robot_poses)
+
+    def get_robot(self, index: int) -> Self:
+        """
+        Get the handle that controls one robot in the scene.
+
+        Robot 0 is this simulator itself. Every other robot gets a handle of the
+        same class that shares this simulator's Mujoco process, so its joint,
+        base, keyframe, status and LED commands work exactly as they do on
+        robot 0. Camera, sensor and lidar data are only rendered for robot 0, so
+        those calls raise NotImplementedError on the other handles. Stopping any
+        handle stops the whole simulation.
+
+        Args:
+            index: The robot, from 0 to `num_robots - 1`.
+
+        Returns:
+            The robot's handle. Repeated calls return the same handle.
+
+        Raises:
+            IndexError: If there is no such robot.
+        """
+        if self._primary is not None:
+            return self._primary.get_robot(index)
+        if not 0 <= index < self.num_robots:
+            raise IndexError(f"Robot {index} does not exist; the scene has {self.num_robots} robot(s).")
+        if index == 0:
+            return self
+        if index not in self._robot_handles:
+            self._robot_handles[index] = self._make_robot_handle(index)
+        return self._robot_handles[index]
+
+    def _make_robot_handle(self, index: int) -> Self:
+        """
+        Make a handle for an additional robot that shares this simulator's process.
+
+        A shallow copy keeps the Manager, the stop event, the server process and
+        the robot model shared, and swaps in the robot's own proxies, command
+        lock and subsystems, so no second URDF is generated and no second
+        Manager is started.
+
+        Args:
+            index: The robot, 1 or more.
+
+        Returns:
+            The handle.
+        """
+        handle = copy.copy(self)
+        handle._primary = self
+        handle.robot_index = index
+        handle.data_proxies = self._additional_robot_proxies[index - 1]
+        handle._command_lock = Lock()
+        handle._robot_handles = {}
+        handle._last_movement_positions = {}
+        handle._init_subsystems()
+        return handle
+
+    def _require_robot_0(self, feature: str) -> None:
+        """
+        Refuse a call that only robot 0 supports.
+
+        Args:
+            feature: What was asked for, for the error message.
+
+        Returns:
+            None.
+
+        Raises:
+            NotImplementedError: If this handle is not robot 0.
+        """
+        if self.robot_index != 0:
+            raise NotImplementedError(
+                f"{feature} is only simulated for robot 0, not robot {self.robot_index}."
+            )
 
     @staticmethod
     def get_scene_xml_path() -> str:
@@ -151,6 +272,11 @@ class StretchMujocoSimulator:
             None. Returns once the first status and camera frame arrive and the
             robot is homed, or early if the Mujoco process exits.
         """
+        if self._primary is not None:
+            raise RuntimeError(
+                f"Robot {self.robot_index} shares robot 0's simulation; call start() on robot 0."
+            )
+
         self.is_stop_called = False
 
         mujoco_server = MujocoServer  # Headless
@@ -183,6 +309,8 @@ class StretchMujocoSimulator:
                 self._start_rotation_quat,
                 viewer_track_body,
                 viewer_look_at_body,
+                self._additional_robot_poses,
+                self._additional_robot_proxies,
             ),
             daemon=False,  # We're gonna handle terminating this in stop_mujoco_process()
         )
@@ -197,7 +325,11 @@ class StretchMujocoSimulator:
         # Poll often so start() returns soon after the first camera frame, but
         # only report the wait once a second.
         last_waiting_message = time.perf_counter()
-        while self.pull_status().time == 0 or self.pull_camera_data().time == 0:
+        robots = [self.get_robot(index) for index in range(self.num_robots)]
+        while (
+            any(robot.pull_status().time == 0 for robot in robots)
+            or self.pull_camera_data().time == 0
+        ):
             time.sleep(0.05)
             if time.perf_counter() - last_waiting_message >= 1.0:
                 last_waiting_message = time.perf_counter()
@@ -209,7 +341,11 @@ class StretchMujocoSimulator:
 
         click.secho("The Mujoco Simulator is connected.", fg="green")
 
-        self.home()
+        # Start every robot homing before waiting on any of them, so they home together.
+        for robot in robots:
+            robot._send_keyframe("home")
+        for robot in robots:
+            robot.wait_command(timeout=30.0)
 
     def _stop_from_signal(self) -> None:
         """
@@ -237,6 +373,9 @@ class StretchMujocoSimulator:
         Returns:
             None.
         """
+        if self._primary is not None:
+            return self._primary.stop()
+
         if self.is_stop_called:
             return
 
@@ -314,14 +453,30 @@ class StretchMujocoSimulator:
         )
 
     @require_connection
-    def home(self) -> None:
+    def _send_keyframe(self, name: str) -> None:
         """
-        Move the robot to home position
+        Command this handle's robot to a keyframe pose, without waiting for it.
+
+        Args:
+            name: The keyframe, e.g. "home" or "stow".
+
+        Returns:
+            None.
         """
         with self._command_lock:
             command = self.data_proxies.get_command()
-            command.set_keyframe(CommandKeyframe(name="home", trigger=True))
+            command.set_keyframe(CommandKeyframe(name=name, trigger=True))
             self.data_proxies.set_command(command)
+
+    @require_connection
+    def home(self) -> None:
+        """
+        Move the robot to its home pose and block until it gets there.
+
+        Returns:
+            None.
+        """
+        self._send_keyframe("home")
 
         # See stow(): the joints ramp into the pose and finish at different times.
         self.wait_command(timeout=30.0)
@@ -329,12 +484,12 @@ class StretchMujocoSimulator:
     @require_connection
     def stow(self) -> None:
         """
-        Move the robot to stow position
+        Move the robot to its stow pose and block until it gets there.
+
+        Returns:
+            None.
         """
-        with self._command_lock:
-            command = self.data_proxies.get_command()
-            command.set_keyframe(CommandKeyframe(name="stow", trigger=True))
-            self.data_proxies.set_command(command)
+        self._send_keyframe("stow")
 
         # Every joint ramps into the pose now, and they finish at different times
         # (the lift crosses most of its travel while the wrist is long done), so
@@ -493,8 +648,6 @@ class StretchMujocoSimulator:
             last_positions = current_positions
             
         return False
-
-    _last_movement_positions: dict[Actuators, float | tuple[float, float, float]] = {}
 
     def _has_move_in_flight(self, actuator: Actuators, status: StatusStretchJoints) -> bool:
         """Whether the server still has a rate-limited move in flight for `actuator`.
@@ -749,15 +902,29 @@ class StretchMujocoSimulator:
     @require_connection
     def pull_camera_data(self) -> StatusStretchCameras:
         """
-        Pull camera data from the simulator and return as a StatusStretchCameras
+        Pull camera data from the simulator and return as a StatusStretchCameras.
+
+        Returns:
+            The latest camera frames.
+
+        Raises:
+            NotImplementedError: On a handle other than robot 0's.
         """
+        self._require_robot_0("Camera data")
         return self.data_proxies.get_cameras()
 
     @require_connection
     def pull_sensor_data(self) -> StatusStretchSensors:
         """
-        Pull sensor data from the simulator and return as a StatusStretchSensors
+        Pull sensor data from the simulator and return as a StatusStretchSensors.
+
+        Returns:
+            The latest sensor readings.
+
+        Raises:
+            NotImplementedError: On a handle other than robot 0's.
         """
+        self._require_robot_0("Sensor data")
         return self.data_proxies.get_sensors()
 
     @require_connection
@@ -786,7 +953,14 @@ class StretchMujocoSimulator:
         Check if the simulator and mujoco are running, or if the stopevent signal has been triggered.
 
         Side-effect here is that if the mujoco process is terminated or the stopevent is triggered, `self.stop()` is called.
+        Handles from `get_robot()` report robot 0's simulator.
+
+        Returns:
+            True while the simulation is running.
         """
+        if self._primary is not None:
+            return self._primary.is_running()
+
         if self.is_mujoco_process_dead_or_stopevent_triggered():
             # Send the signal to stop the program:
             self.stop()
