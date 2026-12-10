@@ -8,7 +8,7 @@ from stretch4_mujoco.safe_motions.motion_overrides import WHEEL_ACTUATORS
 from stretch4_mujoco.safe_motions.safe_motion import SafeMotion
 
 if TYPE_CHECKING:
-    from stretch4_mujoco.mujoco_server import MujocoServer
+    from stretch4_mujoco.mujoco_robot import MujocoRobot
     from stretch4_mujoco.safe_motions.motion_overrides import MotionOverrides
     from stretch4_mujoco.trapezoidal_profile import TrapezoidalProfile
 
@@ -31,10 +31,17 @@ class SafeMotionGuardedContact(SafeMotion):
     config carries the robot's own amp figures so the two stay in step.
     """
 
-    def __init__(self, mujoco_server: "MujocoServer", overrides: "MotionOverrides"):
+    def __init__(self, robot: "MujocoRobot", overrides: "MotionOverrides"):
+        """
+        Bind a safe motion to the robot it guards.
+
+        Args:
+            robot: The robot whose motion this restricts.
+            overrides: The override actions shared by the robot's safe motions.
+        """
         super().__init__(
             name="safe_motion_guarded_contact",
-            mujoco_server=mujoco_server,
+            robot=robot,
             overrides=overrides,
         )
         self.status = {
@@ -53,7 +60,7 @@ class SafeMotionGuardedContact(SafeMotion):
         # releases it but leaning harder does not.
         self._trip_direction: dict[str, int] = {}
         # The command counter as it stood at the trip, so a later command is
-        # recognisable as new. See `MujocoServer.actuator_command_seq`.
+        # recognisable as new. See `MujocoRobot.actuator_command_seq`.
         self._trip_command_seq: dict[str, int] = {}
 
         self._servo_params: dict[str, dict] = {}
@@ -61,7 +68,7 @@ class SafeMotionGuardedContact(SafeMotion):
         self._stall_since: dict[str, float | None] = {}
 
         for actuator_name, gains in self.params.get("joints", {}).items():
-            if mujoco_server.joint_profiles.get(actuator_name) is None and (
+            if robot.joint_profiles.get(actuator_name) is None and (
                 actuator_name not in WHEEL_NAMES
             ):
                 continue
@@ -69,7 +76,7 @@ class SafeMotionGuardedContact(SafeMotion):
             self._register(actuator_name)
 
         for actuator_name, gains in self.params.get("servo_joints", {}).items():
-            if mujoco_server.joint_profiles.get(actuator_name) is None:
+            if robot.joint_profiles.get(actuator_name) is None:
                 continue
             self._servo_params[actuator_name] = gains
             self._stall_since[actuator_name] = None
@@ -104,7 +111,7 @@ class SafeMotionGuardedContact(SafeMotion):
 
     def _is_driving(self, actuator_name: str, profile: "TrapezoidalProfile") -> int:
         """Which way the actuator is pushing: -1, 0 or +1."""
-        error = profile.current_pos - self.mujoco_server._measured_position(actuator_name)
+        error = profile.current_pos - self.robot._measured_position(actuator_name)
         if abs(error) <= self.params.get("drive_deadband", 0.001):
             return 0
         return 1 if error > 0 else -1
@@ -117,7 +124,7 @@ class SafeMotionGuardedContact(SafeMotion):
         slower than real time.
         """
         gains = self._servo_params[actuator_name]
-        velocity = abs(float(self.mujoco_server.mjdata.actuator(actuator_name).velocity[0]))
+        velocity = abs(float(self.robot.actuator(actuator_name).velocity[0]))
         stalled = velocity < gains["stall_min_vel"]
         over_effort = abs(effort_pct) > self.threshold_pct(actuator_name)
 
@@ -125,7 +132,7 @@ class SafeMotionGuardedContact(SafeMotion):
             self._stall_since[actuator_name] = None
             return False
 
-        now = float(self.mujoco_server.mjdata.time)
+        now = float(self.robot.mjdata.time)
         if self._stall_since[actuator_name] is None:
             self._stall_since[actuator_name] = now
         return now - self._stall_since[actuator_name] > gains["stall_max_time_s"]
@@ -147,14 +154,14 @@ class SafeMotionGuardedContact(SafeMotion):
         contact solver throws when two meshes first touch. Filtering is what
         keeps the solver's transients from reading as collisions.
         """
-        mjdata = self.mujoco_server.mjdata
-        mjmodel = self.mujoco_server.mjmodel
-        actuator_id = mjdata.actuator(actuator_name).id
+        mjmodel = self.robot.mjmodel
+        actuator = self.robot.actuator(actuator_name)
+        actuator_id = actuator.id
         force_limit = float(mjmodel.actuator_forcerange[actuator_id][1])
         if force_limit <= 0:
             return 0.0
 
-        raw_pct = 100.0 * float(mjdata.actuator(actuator_name).force[0]) / force_limit
+        raw_pct = 100.0 * float(actuator.force[0]) / force_limit
 
         cutoff_hz = self.params.get("effort_lpf_hz", 2.0)
         tau = 1.0 / (2.0 * math.pi * cutoff_hz) if cutoff_hz > 0 else 0.0
@@ -191,7 +198,7 @@ class SafeMotionGuardedContact(SafeMotion):
         return triggered
 
     def _step_joint(self, actuator_name: str) -> bool:
-        profile = self.mujoco_server.joint_profiles.get(actuator_name)
+        profile = self.robot.joint_profiles.get(actuator_name)
         if profile is None:
             return False
 
@@ -199,7 +206,7 @@ class SafeMotionGuardedContact(SafeMotion):
         # Read before the hold pins the profile, so both reflect the caller's
         # intent for this cycle rather than the override's.
         commanded = self._commanded_direction(profile)
-        command_seq = self.mujoco_server.actuator_command_seq.get(actuator_name, 0)
+        command_seq = self.robot.actuator_command_seq.get(actuator_name, 0)
         was_tripped = self.status["in_guarded_event"][actuator_name]
 
         if was_tripped:
@@ -252,7 +259,7 @@ class SafeMotionGuardedContact(SafeMotion):
         if not wheels:
             return False
 
-        base_controller = self.mujoco_server.base_controller
+        base_controller = self.robot.base_controller
         is_commanded = (
             base_controller.active_velocity is not None
             or base_controller.active_translate_x is not None

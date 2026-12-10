@@ -145,6 +145,35 @@ sim.add_world_frame((0.2,0,0), (1.57,0,0)) # (x, y, z), (r, p, y)
 
 <img src="images/rotate_coordinate_frames.png" width=400/>
 
+### Multiple robots
+
+Pass `additional_robot_poses` to spawn more Stretch 4 robots next to the one the scene includes, and use `sim.get_robot(index)` to get a handle for each:
+
+```python
+from stretch4_mujoco.multi_robot import RobotPose
+
+sim = Stretch4MujocoSimulator(
+    additional_robot_poses=[RobotPose(translation=[0.7, 0.0, 0.0])],
+)
+sim.start()
+
+robot_1 = sim                # robot 0, the scene's own robot
+robot_2 = sim.get_robot(1)   # a Stretch4MujocoSimulator for the second robot
+
+robot_1.home()
+robot_2.home()
+robot_2.lift.move_to(0.8)
+```
+
+Every handle has the same joint, base, keyframe, status and LED API as `sim`. Some things to know:
+
+- The extra robots are attached to the scene XML when the simulator starts, so they cannot be combined with a prebuilt `model`. The scene needs a `floor` geom for their omniwheels to drive on.
+- Robot 0 keeps its plain element names. Robot `i` has its names prefixed with `robot{i}/` (e.g. `robot1/lift`, `robot1/stretch4`), which is what to pass to `viewer_track_body`, for example.
+- Cameras, lidar and the other sensors are only simulated for robot 0. On the other handles, `pull_camera_data()`, `pull_sensor_data()`, `pull_lidar_points()` and `pull_line_sensor_points()` raise `NotImplementedError`.
+- `start()` homes every robot. `stop()` on any handle stops the whole simulation.
+
+See [dual_robot.py](../examples/dual_robot.py) for two robots at a table, teleoperated one at a time: Tab switches robots with `--keyboard`, and RT + D-pad right with `--gamepad`. `KeyboardTeleop` and `GamepadTeleop` take a `robots` list for this.
+
 ## More to know
 
 ### Behind the scenes

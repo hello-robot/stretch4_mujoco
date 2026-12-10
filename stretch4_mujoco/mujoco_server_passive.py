@@ -10,6 +10,7 @@ import mujoco._functions
 import mujoco.viewer
 from mujoco._enums import mjtGeom
 from stretch4_mujoco.enums.stretch_cameras import StretchCameras
+from stretch4_mujoco.mujoco_robot import MujocoRobot
 from stretch4_mujoco.mujoco_server import MujocoServer
 from stretch4_mujoco.utils import FpsCounter
 
@@ -140,8 +141,17 @@ class MujocoServerPassive(MujocoServer):
 
             click.secho("Mujoco viewer has terminated.", fg="blue")
 
-    def push_command(self, command_status:StatusCommand):
+    def push_command(self, command_status: StatusCommand, robot: MujocoRobot | None = None) -> None:
+        """
+        Draw any requested world-frame arrows in the viewer, then apply the robot's commands.
 
+        Args:
+            command_status: The robot's current command, from its proxies.
+            robot: The robot that sent it, or None for robot 0.
+
+        Returns:
+            None.
+        """
         command_arrows = command_status.coordinate_frame_arrows_viz.copy()
 
         for arrows in command_arrows:
@@ -150,7 +160,7 @@ class MujocoServerPassive(MujocoServer):
 
                 command_status.coordinate_frame_arrows_viz.remove(arrows)
 
-        super().push_command(command_status)
+        super().push_command(command_status, robot)
 
 
     @override

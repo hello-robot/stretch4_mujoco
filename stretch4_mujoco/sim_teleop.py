@@ -73,6 +73,7 @@ ctrl + (shift) + @: Increase base velocity
 ctrl + (shift) + !: Decrease base velocity
 L : Print status
 I : Set EYE colour (opens a prompt)
+TAB : Switch robot (in a scene with several robots)
 . : Stop
 ====================================="""
 
@@ -191,10 +192,36 @@ class KeyboardTeleop:
 
     Held movement keys are re-applied on a background thread at `rate_hz`
     until released, mirroring the pattern in `examples/keyboard_teleop.py`.
+
+    Given several `robots`, Tab hands control to the next one, see `cycle_robot()`.
     """
 
-    def __init__(self, sim: StretchMujocoSimulator, rate_hz: float = 30.0):
+    def __init__(
+        self,
+        sim: StretchMujocoSimulator,
+        rate_hz: float = 30.0,
+        robots: list[StretchMujocoSimulator] | None = None,
+        on_robot_switched: Callable[[int, StretchMujocoSimulator], None] | None = None,
+    ):
+        """
+        Set up keyboard control of `sim`. Nothing is read until `start()`.
+
+        Args:
+            sim: The robot to control first.
+            rate_hz: Rate to re-apply held keys at.
+            robots: Every robot Tab cycles through, e.g. the handles from
+                `sim.get_robot(index)`. None, or a single robot, disables Tab.
+            on_robot_switched: Called with the new robot's position in `robots`
+                and its handle each time control moves to another robot.
+
+        Raises:
+            ValueError: If `robots` is given and does not contain `sim`.
+        """
         self.sim = sim
+        self.robots, self._robot_position = _robot_list(sim, robots)
+        self.on_robot_switched = on_robot_switched
+        # Set by the listener thread, acted on by the teleop loop, see `on_press()`.
+        self._switch_robot_requested = threading.Event()
         self._rate_hz = rate_hz
         self.base_velocity = _KeyboardBaseVelocity()
 
@@ -240,6 +267,9 @@ class KeyboardTeleop:
         period = 1.0 / self._rate_hz
         while not self._stop_event.is_set() and self.sim.is_running():
             start = time.perf_counter()
+            if self._switch_robot_requested.is_set():
+                self._switch_robot_requested.clear()
+                self.cycle_robot()
             if self.is_keyboard_control_active:
                 for key in list(self.key_buffer):
                     if isinstance(key, keyboard.KeyCode):
@@ -268,6 +298,14 @@ class KeyboardTeleop:
         """
         if key == keyboard.Key.ctrl:
             self.ctrl_pressed = True
+
+        if key == keyboard.Key.tab:
+            # Switched on the teleop loop's thread rather than here: the loop may
+            # be about to re-apply a held key, and doing that to the old robot
+            # after its keys were released would leave it driving on its own.
+            if len(self.robots) > 1 and self.is_keyboard_control_active:
+                self._switch_robot_requested.set()
+            return
 
         if key not in self.key_buffer and len(self.key_buffer) <= 3:
             self.key_buffer.append(key)
@@ -298,6 +336,26 @@ class KeyboardTeleop:
             if isinstance(key, keyboard.KeyCode):
                 self.keyboard_control_release(key.char)
         self.key_buffer.clear()
+
+    def cycle_robot(self) -> None:
+        """
+        Hand keyboard control to the next robot in `robots`.
+
+        Whatever the held keys were driving on the current robot is stopped
+        first, and the keys are forgotten, so a key still held through the
+        switch does not carry over to the new robot until it is pressed again.
+
+        Returns:
+            None.
+        """
+        if len(self.robots) < 2:
+            return
+        self._release_held_keys()
+        self._robot_position = (self._robot_position + 1) % len(self.robots)
+        self.sim = self.robots[self._robot_position]
+        click.secho(f"Keyboard now controls robot {self._robot_position + 1}.", fg="cyan")
+        if self.on_robot_switched is not None:
+            self.on_robot_switched(self._robot_position, self.sim)
 
     def prompt_led_ring(self):
         """Ask on the terminal for a new eye colour and apply it.
@@ -483,6 +541,7 @@ class GamepadTeleop:
     * RT + A          - cycle motion profile (SLOW / MEDIUM / FAST)
     * RT + B          - cycle contact-sensitivity profile (announced only; no-op in sim)
     * RT + Back       - announce the current settings
+    * RT + D-pad right - control the next robot, when given several `robots`
     * Hold Back 3s    - stow
     * Hold Start 3s   - change gripper handedness (moves the wrist)
     * Hold X 0.5s     - run `fn_button_command` (disabled unless `enable_fn_button` is set)
@@ -497,7 +556,24 @@ class GamepadTeleop:
         sim: StretchMujocoSimulator,
         rate_hz: float | None = None,
         print_mapping_on_start: bool = True,
+        robots: list[StretchMujocoSimulator] | None = None,
+        on_robot_switched: Callable[[int, StretchMujocoSimulator], None] | None = None,
     ):
+        """
+        Set up gamepad control of `sim`. Nothing is read until `start()`.
+
+        Args:
+            sim: The robot to control first.
+            rate_hz: Rate to step the mapping at, or None for `1 / STEP_SLEEP`.
+            print_mapping_on_start: Print the active mapping's button table on `start()`.
+            robots: Every robot RT + D-pad right cycles through, e.g. the handles
+                from `sim.get_robot(index)`. None, or a single robot, disables it.
+            on_robot_switched: Called with the new robot's position in `robots`
+                and its handle each time control moves to another robot.
+
+        Raises:
+            ValueError: If `robots` is given and does not contain `sim`.
+        """
         from stretch4_mujoco.gamepad_controller import (
             ButtonPressCounter,
             GamePadController,
@@ -506,6 +582,8 @@ class GamepadTeleop:
 
         self.sim = sim
         self.robot = sim  # the mappings take the simulator where the robot takes a Robot
+        self.robots, self._robot_position = _robot_list(sim, robots)
+        self.on_robot_switched = on_robot_switched
 
         self.motion_profile = MotionProfile.MEDIUM
         self.gripper_handedness = GripperHandedness.RIGHT
@@ -536,6 +614,7 @@ class GamepadTeleop:
         self.bottom_button_counter = ButtonPressCounter("bottom_button_pressed")
         self.right_button_counter = ButtonPressCounter("right_button_pressed")
         self.select_button_counter = ButtonPressCounter("select_button_pressed")
+        self.right_pad_counter = ButtonPressCounter("right_pad_pressed")
         self.gripper = None
 
         self.gripper_name = "stretch_gripper"
@@ -822,6 +901,7 @@ class GamepadTeleop:
         self.bottom_button_counter.step(self.controller_state)
         self.right_button_counter.step(self.controller_state)
         self.select_button_counter.step(self.controller_state)
+        self.right_pad_counter.step(self.controller_state)
 
         def on_top_tap():
             self.cycle_mapping()
@@ -853,6 +933,44 @@ class GamepadTeleop:
             self.stow_robot()
 
         self.select_button_counter.trigger_on_hold(START_BUTTON_HOLD_TIME_S, on_select_hold)
+
+        def on_right_pad_tap():
+            # With RT held the D-pad drives nothing in either mapping, so the
+            # combination is free to pick the robot.
+            if rt_pulled:
+                self.cycle_robot()
+
+        self.right_pad_counter.trigger_on_tap(on_right_pad_tap)
+
+    def cycle_robot(self) -> None:
+        """
+        Hand gamepad control to the next robot in `robots`.
+
+        The current robot is brought to a stop first. Called from the control
+        loop, so no command for the old robot can land after the switch.
+
+        Returns:
+            None.
+        """
+        if len(self.robots) < 2:
+            return
+        self._safety_stop(self.sim)
+        self._robot_position = (self._robot_position + 1) % len(self.robots)
+        self.sim = self.robots[self._robot_position]
+        self.robot = self.sim
+        self.status = self.sim.pull_status()
+        self.contact_sensitivity_profile.apply(self.sim)
+
+        click.secho(f"Gamepad now controls robot {self._robot_position + 1}.", fg="cyan")
+        self.gamepad_controller.vibrate_sequence(
+            sequence_ms=[100] * (2 * self._robot_position + 1),
+            strong_magnitude=1.0,
+            weak_magnitude=1.0,
+            tag="robot_switch",
+            cooldown=0.0,
+        )
+        if self.on_robot_switched is not None:
+            self.on_robot_switched(self._robot_position, self.sim)
 
     def manage_start_button(self, robot):
         """
@@ -1051,6 +1169,31 @@ class GamepadTeleop:
     @property
     def gamepad(self):
         return self.gamepad_controller
+
+
+def _robot_list(
+    sim: StretchMujocoSimulator, robots: list[StretchMujocoSimulator] | None
+) -> tuple[list[StretchMujocoSimulator], int]:
+    """
+    Check a teleop's robots argument and find where control starts.
+
+    Args:
+        sim: The robot the teleop controls first.
+        robots: The robots it can switch between, or None for just `sim`.
+
+    Returns:
+        The robots, and the position of `sim` among them.
+
+    Raises:
+        ValueError: If `robots` does not contain `sim`.
+    """
+    if not robots:
+        return [sim], 0
+    robots = list(robots)
+    for position, robot in enumerate(robots):
+        if robot is sim:
+            return robots, position
+    raise ValueError("`robots` must include `sim`, the robot control starts on.")
 
 
 def _build_flying_gripper_controller(sim: StretchMujocoSimulator) -> object:

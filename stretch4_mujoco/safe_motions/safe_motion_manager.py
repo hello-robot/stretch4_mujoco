@@ -7,7 +7,7 @@ from stretch4_mujoco.safe_motions.motion_overrides import MotionOverrides
 from stretch4_mujoco.safe_motions.safe_motion import SafeMotion
 
 if TYPE_CHECKING:
-    from stretch4_mujoco.mujoco_server import MujocoServer
+    from stretch4_mujoco.mujoco_robot import MujocoRobot
 
 
 class SafeMotionManager:
@@ -19,22 +19,28 @@ class SafeMotionManager:
     Stretch 3 model -- gets an empty manager that costs nothing to step.
     """
 
-    def __init__(self, mujoco_server: "MujocoServer"):
-        self.mujoco_server = mujoco_server
+    def __init__(self, robot: "MujocoRobot"):
+        """
+        Load the safe motions the robot's settings enable.
+
+        Args:
+            robot: The robot the safe motions guard.
+        """
+        self.robot = robot
         self.controllers: dict[str, SafeMotion] = {}
         self.status: dict[str, list[str]] = {"safe_motions_triggered": []}
         # Shared, so two safe motions holding the same joint do not release it
         # out from under each other. See `MotionOverrides`.
-        self.overrides = MotionOverrides(mujoco_server)
+        self.overrides = MotionOverrides(robot)
 
-        settings = mujoco_server.robot_settings
+        settings = robot.robot_settings
         for name in settings.get("safe_motion_manager", {}).get("controllers", []):
             params = settings.get(name)
             if not params or not params.get("enabled", 1):
                 continue
             module = importlib.import_module(params["py_module_name"])
             controller = getattr(module, params["py_class_name"])(
-                mujoco_server, self.overrides
+                robot, self.overrides
             )
             self.controllers[name] = controller
             click.secho(f"Started SafeMotion {name}", fg="green")

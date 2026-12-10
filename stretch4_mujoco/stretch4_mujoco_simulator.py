@@ -12,6 +12,8 @@ from stretch4_mujoco.datamodels.status_stretch_camera import StatusStretchCamera
 from stretch4_mujoco.enums.actuators import Actuators
 from stretch4_mujoco.enums.led_ring import LED_RING_DEFAULT_RGBA, LedRingAnimation
 from stretch4_mujoco.enums.stretch_cameras import StretchCameras
+from stretch4_mujoco.mujoco_server import MujocoServerProxies
+from stretch4_mujoco.multi_robot import RobotPose
 from stretch4_mujoco.stretch_mujoco_simulator import StretchMujocoSimulator
 from stretch4_mujoco.utils import block_until_check_succeeds, require_connection
 
@@ -43,16 +45,43 @@ class Stretch4MujocoSimulator(StretchMujocoSimulator):
         start_rotation_quat: list | None = None,
         use_full_center_camera_resolution: bool = False,
         tool_name: str | None = None,
+        additional_robot_poses: list[RobotPose] | None = None,
     ) -> None:
         """
-        `tool_name` picks the stretch4_urdf tool to build the robot with, e.g.
-        `PARALLEL_GRIPPER_TOOL_NAME` for the parallel gripper (PG4). None uses the
-        standard Stretch 4 gripper (SG4). The `gripper` actuator keeps the same units
-        for either gripper, see `config.robot_settings_se4_pg4`.
+        Set up a Stretch 4 simulation, optionally with several robots in the scene.
 
-        Note that a prebuilt `model` already has its tool baked in, so pass the same
-        `tool_name` that the model was generated with.
+        Every robot is built with the same tool. The `gripper` actuator keeps the
+        same units for either gripper, see `config.robot_settings_se4_pg4`.
+
+        Args:
+            scene_xml_path: Path to the scene XML, or None for the default scene.
+            model: A prebuilt model to simulate instead of `scene_xml_path`. It
+                already has its tool baked in, so pass the same `tool_name` that
+                the model was generated with.
+            camera_hz: Rate to render robot 0's cameras at.
+            cameras_to_use: Robot 0's cameras to render. Empty renders them all.
+            start_translation: Robot 0's spawn translation, or None to keep the scene's.
+            start_rotation_quat: Robot 0's spawn orientation, or None to keep the scene's.
+            use_full_center_camera_resolution: Render the center head camera at
+                full resolution instead of the low-resolution stand-in.
+            tool_name: The stretch4_urdf tool to build the robots with, e.g.
+                `PARALLEL_GRIPPER_TOOL_NAME` for the parallel gripper (PG4). None
+                uses the standard Stretch 4 gripper (SG4).
+            additional_robot_poses: Spawn poses of further robots to add to the
+                scene next to robot 0. Use `get_robot(index)` to control them;
+                robot `i` is spawned at `additional_robot_poses[i - 1]`. Needs a
+                scene XML that includes a robot, not a prebuilt `model`.
+
+        Raises:
+            ValueError: If `additional_robot_poses` is combined with `model`.
         """
+        additional_robot_poses = list(additional_robot_poses or [])
+        if additional_robot_poses and model is not None:
+            raise ValueError(
+                "Additional robots are attached to a scene XML at start(); they cannot be "
+                "added to a prebuilt model. Pass scene_xml_path instead."
+            )
+
         if model is None and scene_xml_path is None:
             # if no scene or model is provided, use the se4 default
             scene_xml_path = self.get_scene_xml_path()
@@ -81,6 +110,11 @@ class Stretch4MujocoSimulator(StretchMujocoSimulator):
         # Dynamically generate the MJCF so it's ready for any scene that includes it.
         # The server only loads it on `start()`.
         self.get_robot_xml_path(urdf_path=self.urdf_path)
+
+        self._additional_robot_poses = additional_robot_poses
+        self._additional_robot_proxies = [
+            MujocoServerProxies.default(self._manager) for _ in additional_robot_poses
+        ]
 
         joint_positions = {
             "wrist_yaw": 0.0,
@@ -399,7 +433,14 @@ class Stretch4MujocoSimulator(StretchMujocoSimulator):
     def pull_lidar_points(self) -> dict[str, np.ndarray]:
         """
         Traces rays and computes point clouds from the simulated lidars.
+
+        Returns:
+            The world-frame hit points of each lidar, keyed "left" and "right".
+
+        Raises:
+            NotImplementedError: On a handle other than robot 0's.
         """
+        self._require_robot_0("Lidar data")
         return self.data_proxies.get_lidar_points()
 
     @require_connection
@@ -411,7 +452,14 @@ class Stretch4MujocoSimulator(StretchMujocoSimulator):
         Only bins that measured a distance are included. For the per-bin ranges
         and status codes the real robot reports, use `pull_sensor_data()` and its
         `line_sensor_ranges`/`line_sensor_codes`.
+
+        Returns:
+            The hit points of each line sensor, keyed `sensor_0` ... `sensor_5`.
+
+        Raises:
+            NotImplementedError: On a handle other than robot 0's.
         """
+        self._require_robot_0("Line sensor data")
         sensors = self.data_proxies.get_sensors()
         if sensors.line_sensor_points is None:
             return {}
