@@ -124,7 +124,7 @@ def camera_manager():
     whichever one `use_full_center_camera_resolution` selects.
 
     Returns:
-        The camera manager, closed after the module's tests.
+        Robot 0's camera renderers, closed after the module's tests.
     """
     cameras = list(BASELINE_RENDER_MS)
     model = mujoco.MjModel.from_xml_path(Stretch4MujocoSimulator.get_scene_xml_path())
@@ -133,7 +133,8 @@ def camera_manager():
     manager = MujocoServerCameraManagerSync(
         camera_hz=30, cameras_to_use=cameras, mujoco_server=SimpleNamespace(mjmodel=model, mjdata=data)
     )
-    yield manager
+    # Renderers are created per robot, on first use; robot 0 is the scene's robot.
+    yield manager.get_robot_cameras(0)
     manager.close()
 
 

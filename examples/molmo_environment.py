@@ -18,6 +18,11 @@ stretch4_mujoco control/camera/lidar API drives the robot inside the house.
 `StretchRobot(Robot)` subclass if you later want to run Stretch through their
 datagen pipeline instead of through `Stretch4MujocoSimulator`.
 
+With --num_robots N the house gets N robots side by side, robot 0 at the spawn
+point and the rest `--robot_spacing` apart to its left. `sim.get_robot(i)` drives
+robot i, and --keyboard/--gamepad switch between them (Tab, or RT + D-pad right);
+the camera and lidar views follow the robot being driven.
+
 Requires the Linux-only `molmo` extra: `uv pip install -e ".[molmo]"`.
 
 Usage:
@@ -29,6 +34,9 @@ Usage:
 
     # With the parallel gripper (PG4) instead of the standard gripper (SG4)
     python -m examples.molmo_environment --parallel_gripper
+
+    # Two robots, driven one at a time from the keyboard
+    python -m examples.molmo_environment --num_robots 2 --keyboard
 """
 
 import re
@@ -42,11 +50,9 @@ from mujoco import MjModel, MjSpec, MjsBody
 
 from examples.camera_feeds import show_camera_feeds_sync
 from examples.rerun_utils import RerunLogger
+from stretch4_mujoco.multi_robot import attach_robot, robot_name_prefix
+from stretch4_mujoco.sim_teleop import highlight_active_robot
 from stretch4_mujoco.stretch4_mujoco_simulator import Stretch4MujocoSimulator
-
-# `mjcf_generator.generate_mjcf()` names the root (free-jointed) body "stretch4",
-# and `utils.change_start_pose()` looks that name up to set the spawn pose.
-STRETCH_ROOT_BODY = "stretch4"
 
 # The wheel contact pairs in models/stretch_4/contact.xml are written against a
 # geom named "floor" (the one in models/room_scene/room_scene.xml). A MolmoSpaces
@@ -159,60 +165,6 @@ def find_floor_geoms(spec: MjSpec) -> list[str]:
     return floor_geoms
 
 
-def retarget_wheel_contact_pairs(robot_spec: MjSpec, floor_geom_names: list[str]) -> None:
-    """
-    Point the omniwheel contact pairs at the scene's floors instead of "floor".
-
-    This is what makes the omniwheels behave like omniwheels rather than like
-    rigid casters, so it is not optional. The pairs carry an anisotropic sliding
-    friction (`friction="0.001 1.0"`, i.e. near-frictionless along the roller
-    axis and grippy along the drive direction), and a `<geom friction=...>`
-    cannot express that -- geom-level friction applies the same coefficient to
-    both tangential directions. MuJoCo only ever derives friction from a geom
-    pair when there is no explicit `<pair>`, so dropping these pairs silently
-    turns the base into a normal three-wheeled cart.
-
-    Explicit pairs also bypass contype/conaffinity filtering, so the wheels are
-    guaranteed contact with every floor listed here.
-
-    Args:
-        robot_spec: the Stretch MjSpec, before it is attached to the scene.
-        floor_geom_names: scene geoms to generate a pair against, per wheel.
-    """
-    templates = [pair for pair in robot_spec.pairs if pair.geomname1 == STRETCH_FLOOR_GEOM]
-    if not templates:
-        raise RuntimeError(
-            f"No contact pairs against '{STRETCH_FLOOR_GEOM}' found in the Stretch MJCF. "
-            "models/stretch_4/contact.xml is expected to define them for the omniwheels."
-        )
-    if not floor_geom_names:
-        raise RuntimeError(
-            "No floor geoms found in the scene, so the omniwheel contact pairs cannot be "
-            "retargeted. Pass --floor-geom explicitly (repeatable)."
-        )
-
-    for template in templates:
-        for floor_geom_name in floor_geom_names:
-            pair = robot_spec.add_pair()
-            pair.geomname1 = floor_geom_name
-            pair.geomname2 = template.geomname2
-            pair.condim = template.condim
-            pair.friction = template.friction
-            pair.solref = template.solref
-            pair.solreffriction = template.solreffriction
-            pair.solimp = template.solimp
-            pair.margin = template.margin
-            pair.gap = template.gap
-        # The original references a geom name that does not exist in the scene,
-        # so leaving it in place fails the compile. MuJoCo moved element deletion
-        # from `element.delete()` to `spec.delete(element)` after 3.3, and this
-        # repo pins 3.3.1 while MolmoSpaces wants ~=3.5.0, so support both.
-        if hasattr(robot_spec, "delete"):
-            robot_spec.delete(template)
-        else:
-            template.delete()
-
-
 def apply_stretch_solver_options(spec: MjSpec, robot_spec: MjSpec) -> None:
     """
     Copy the solver settings the Stretch model is tuned for onto the scene.
@@ -238,6 +190,7 @@ def add_stretch_to_scene(
     floor_geom_names: list[str] | None = None,
     match_solver_options: bool = True,
     tool_name: str | None = None,
+    prefix: str = "",
 ) -> MjsBody:
     """
     Attach the generated Stretch 4 MJCF to a MolmoSpaces scene spec, in place.
@@ -249,12 +202,16 @@ def add_stretch_to_scene(
        body; Stretch is a mobile base whose root body carries a freejoint and is
        driven by its wheels, and a free-jointed body cannot hang off a mocap
        body. The root is attached straight to a worldbody frame instead.
-    2. An empty name prefix, where MolmoSpaces would pass "robot_0/". Both
-       `MujocoServer` and `utils.change_start_pose()` resolve model elements by
-       their bare names ("stretch4", "base_link", "lift", the lidar sites, ...),
-       so prefixing them would break every lookup. The consequence is that the
-       scene must not already use those names, and only one Stretch can be
-       attached per scene.
+    2. Robot 0 is attached with an empty name prefix, where MolmoSpaces would
+       pass "robot_0/", and robot `i` with "robot{i}/" (see
+       `stretch4_mujoco.multi_robot.robot_name_prefix()`). That is the naming
+       `Stretch4MujocoSimulator` expects: robot 0 under bare names, each further
+       robot reached through `sim.get_robot(i)`. The scene must not already use
+       the robot's bare names.
+
+    The omniwheel contact pairs are retargeted from the "floor" geom the Stretch
+    MJCF is written against onto the scene's own floors, see
+    `multi_robot.attach_robot()`. Without them the base drives like a cart.
 
     Args:
         spec: the MolmoSpaces scene spec to attach into.
@@ -268,38 +225,58 @@ def add_stretch_to_scene(
             model's, see `apply_stretch_solver_options()`.
         tool_name: the stretch4_urdf tool to generate the Stretch with, or None
             for the standard gripper (SG4). Ignored if `robot_xml_path` is given.
+        prefix: the robot's name prefix, see `robot_name_prefix()`.
 
     Returns:
         The attached root body.
+
+    Raises:
+        RuntimeError: If the scene has no floor geoms to drive on.
     """
     if robot_xml_path is None:
         # Regenerates the MJCF from the URDF via mjcf_generator.generate_mjcf().
         robot_xml_path = Stretch4MujocoSimulator.get_robot_xml_path(tool_name)
     if floor_geom_names is None:
         floor_geom_names = find_floor_geoms(spec)
-
-    pos = list(pos) + [0.0] if len(pos) == 2 else list(pos)
-
-    robot_spec = MjSpec.from_file(str(robot_xml_path))
-    retarget_wheel_contact_pairs(robot_spec, floor_geom_names)
+    if not floor_geom_names:
+        raise RuntimeError(
+            "No floor geoms found in the scene, so the omniwheel contact pairs cannot be "
+            "retargeted. Pass --floor-geom explicitly (repeatable)."
+        )
 
     if match_solver_options:
-        apply_stretch_solver_options(spec, robot_spec)
+        apply_stretch_solver_options(spec, MjSpec.from_file(str(robot_xml_path)))
 
-    # Both specs call their root default class "main", so the merged spec ends up
-    # with two of them. That compiles fine, but serializes to a second unnamed
-    # <default> block that MuJoCo then refuses to read back ("empty class name"),
-    # which would make --write-to-file produce a scene nobody can open. Renaming
-    # is purely cosmetic -- elements hold a pointer to their default, not its
-    # name -- and leaves the compiled model bit-for-bit identical.
-    robot_spec.default.name = "stretch_main"
+    return attach_robot(
+        spec,
+        prefix,
+        pos,
+        quat,
+        robot_xml_path=str(robot_xml_path),
+        floor_geom_names=floor_geom_names,
+    )
 
-    robot_root = robot_spec.body(STRETCH_ROOT_BODY)
-    if robot_root is None:
-        raise ValueError(f"Body '{STRETCH_ROOT_BODY}' not found in {robot_xml_path}")
 
-    attach_frame = spec.worldbody.add_frame(pos=pos, quat=quat)
-    return attach_frame.attach_body(robot_root, "", "")
+def spawn_poses(
+    pos: list[float], quat: list[float], num_robots: int, spacing: float
+) -> list[list[float]]:
+    """
+    Place robots side by side, starting at robot 0's spawn and stepping to its left.
+
+    Args:
+        pos: Robot 0's spawn position, [x, y, z].
+        quat: The robots' shared spawn orientation, as a MuJoCo [w, x, y, z] quaternion.
+        num_robots: How many robots to place.
+        spacing: Distance between neighbouring robots, in metres.
+
+    Returns:
+        One [x, y, z] spawn position per robot, robot 0's first.
+    """
+    w, x, y, z = quat
+    yaw = np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+    # The robot's +y (left) in the world frame.
+    left = np.array([-np.sin(yaw), np.cos(yaw), 0.0])
+    return [list(np.asarray(pos, dtype=float) + index * spacing * left) for index in range(num_robots)]
 
 
 def build_model(
@@ -312,26 +289,50 @@ def build_model(
     match_solver_options: bool = True,
     write_to_file: str | None = None,
     tool_name: str | None = None,
+    num_robots: int = 1,
+    robot_spacing: float = 1.0,
 ) -> MjModel:
     """
-    Load a MolmoSpaces scene, attach Stretch 4 to it, and compile it.
+    Load a MolmoSpaces scene, attach one or more Stretch 4 robots to it, and compile it.
 
-    Returns a model ready for `Stretch4MujocoSimulator(model=...)`. x/y may be
-    None to auto-spawn in the scene's largest room, see
-    `resolve_spawn_position()`.
+    x/y may be None to auto-spawn in the scene's largest room, see
+    `resolve_spawn_position()`. Further robots stand `robot_spacing` apart to
+    robot 0's left, see `spawn_poses()`; nothing checks that the spot is free.
+
+    Args:
+        scene_xml_path: The MolmoSpaces (or any) scene XML.
+        x: Robot 0's spawn x, or None for the largest room's centroid.
+        y: Robot 0's spawn y, or None for the largest room's centroid.
+        z: Robot 0's spawn z.
+        quat: The robots' spawn orientation, as a MuJoCo [w, x, y, z] quaternion.
+        floor_geom_names: Scene geoms to drive on. Defaults to `find_floor_geoms()`.
+        match_solver_options: Overwrite the scene's `<option>` with the Stretch model's.
+        write_to_file: Also write the combined scene XML here.
+        tool_name: The stretch4_urdf tool to build the robots with, or None for the SG4.
+        num_robots: How many robots to attach.
+        robot_spacing: Distance between neighbouring robots, in metres.
+
+    Returns:
+        A model ready for `Stretch4MujocoSimulator(model=...)`, which gives each
+        robot after robot 0 a handle through `sim.get_robot(i)`.
     """
     spec = MjSpec.from_file(str(scene_xml_path))
 
     pos = resolve_spawn_position(spec, x, y, z)
 
-    add_stretch_to_scene(
-        spec,
-        pos=pos,
-        quat=quat,
-        floor_geom_names=floor_geom_names,
-        match_solver_options=match_solver_options,
-        tool_name=tool_name,
-    )
+    # Generated once: every robot is the same robot.
+    robot_xml_path = Stretch4MujocoSimulator.get_robot_xml_path(tool_name)
+
+    for index, robot_pos in enumerate(spawn_poses(pos, quat, num_robots, robot_spacing)):
+        add_stretch_to_scene(
+            spec,
+            pos=robot_pos,
+            quat=quat,
+            robot_xml_path=robot_xml_path,
+            floor_geom_names=floor_geom_names,
+            match_solver_options=match_solver_options and index == 0,
+            prefix=robot_name_prefix(index),
+        )
 
     model = spec.compile()
 
@@ -420,6 +421,19 @@ def resolve_molmospaces_scene(dataset: str, split: str, house_index: int, varian
 )
 @click.option("--yaw", type=float, default=0.0, help="Robot spawn yaw about +z, in radians")
 @click.option(
+    "--num_robots",
+    type=click.IntRange(min=1),
+    default=1,
+    help="How many robots to spawn, side by side to the left of robot 0.",
+)
+@click.option(
+    "--robot_spacing",
+    type=float,
+    default=1.0,
+    help="Distance between neighbouring robots, in metres. Not checked against walls "
+    "or furniture, so pass --x/--y/--yaw to place them somewhere clear.",
+)
+@click.option(
     "--floor-geom",
     type=str,
     multiple=True,
@@ -470,6 +484,8 @@ def main(
     y: float | None,
     z: float,
     yaw: float,
+    num_robots: int,
+    robot_spacing: float,
     floor_geom: tuple[str, ...],
     match_solver_options: bool,
     write_to_file: str | None,
@@ -481,7 +497,38 @@ def main(
     lidar: bool,
     opencv: bool,
     show_metrics: bool,
-):
+) -> None:
+    """
+    Load a MolmoSpaces house with one or more Stretch 4 robots in it, and drive them.
+
+    \f
+    Args:
+        scene: Path to a scene XML, overriding the dataset.
+        dataset: MolmoSpaces house dataset.
+        split: Dataset split.
+        house_index: House index within the split.
+        variant: House variant.
+        x: Robot 0's spawn x, or None for the largest room's centroid.
+        y: Robot 0's spawn y, or None for the largest room's centroid.
+        z: Robot 0's spawn z.
+        yaw: The robots' spawn yaw, in radians.
+        num_robots: How many robots to spawn.
+        robot_spacing: Distance between neighbouring robots, in metres.
+        floor_geom: Scene geoms to drive on, or empty to auto-detect.
+        match_solver_options: Overwrite the scene's <option> with the Stretch model's.
+        write_to_file: Also write the combined scene XML here.
+        parallel_gripper: Use the parallel gripper (PG4).
+        headless: Run without the viewer.
+        keyboard: Drive the robots from the keyboard.
+        gamepad: Drive the robots from a gamepad.
+        imagery: Show the driven robot's cameras.
+        lidar: Show the driven robot's lidar point cloud.
+        opencv: Show imagery in OpenCV windows instead of Rerun.
+        show_metrics: Show the physics/camera fps and sim-to-real ratio.
+
+    Returns:
+        None.
+    """
     if keyboard and gamepad:
         raise click.UsageError("Pass at most one of --keyboard/--gamepad.")
 
@@ -499,6 +546,8 @@ def main(
         match_solver_options=match_solver_options,
         write_to_file=write_to_file,
         tool_name=tool_name,
+        num_robots=num_robots,
+        robot_spacing=robot_spacing,
     )
 
     rerun_logger = RerunLogger()
@@ -520,17 +569,37 @@ def main(
             use_stretch_3=False, cameras_to_use=[] if opencv else cameras_to_use
         )
 
+    robots = [sim.get_robot(index) for index in range(sim.num_robots)]
+    # The robot whose cameras and lidar are shown, kept in step with the teleop.
+    active_robot = [sim]
+
+    def on_robot_switched(position: int, robot: Stretch4MujocoSimulator) -> None:
+        """
+        Show which robot now has control, and show its cameras and lidar.
+
+        Args:
+            position: The new robot's position in `robots`.
+            robot: The new robot's handle.
+
+        Returns:
+            None.
+        """
+        highlight_active_robot(robots, position)
+        active_robot[0] = robot
+
     teleop = None
     if keyboard:
         from stretch4_mujoco.sim_teleop import KeyboardTeleop, print_keyboard_help
 
         print_keyboard_help()
-        teleop = KeyboardTeleop(sim)
+        teleop = KeyboardTeleop(sim, robots=robots, on_robot_switched=on_robot_switched)
     elif gamepad:
         from stretch4_mujoco.sim_teleop import GamepadTeleop
 
-        teleop = GamepadTeleop(sim)
+        teleop = GamepadTeleop(sim, robots=robots, on_robot_switched=on_robot_switched)
     if teleop is not None:
+        if len(robots) > 1:
+            highlight_active_robot(robots, 0)
         teleop.start()
 
     try:
@@ -540,16 +609,17 @@ def main(
                 # loop has to pace itself.
                 time.sleep(0.05)
 
+            robot = active_robot[0]
             camera_data = None
             if imagery:
                 if opencv:
-                    show_camera_feeds_sync(sim, show_metrics)
+                    show_camera_feeds_sync(robot, show_metrics)
                 else:
-                    camera_data = sim.pull_camera_data()
+                    camera_data = robot.pull_camera_data()
                     rerun_logger.update_camera_images(camera_data)
 
             if show_metrics and not (imagery and opencv):
-                status = sim.pull_status()
+                status = robot.pull_status()
                 metrics = {"physics_fps": status.fps}
                 if camera_data is not None:
                     metrics["camera_fps"] = camera_data.fps
@@ -558,7 +628,7 @@ def main(
                 )
 
             if lidar:
-                rerun_logger.update_pointcloud_viz(sim.pull_lidar_points(), "world/lidar_points")
+                rerun_logger.update_pointcloud_viz(robot.pull_lidar_points(), "world/lidar_points")
     except KeyboardInterrupt:
         pass
     finally:

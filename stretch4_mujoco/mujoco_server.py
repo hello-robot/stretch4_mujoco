@@ -32,7 +32,12 @@ from stretch4_mujoco.datamodels.status_command import StatusCommand
 # BaseController moved to mujoco_robot.py; re-exported here for existing imports.
 from stretch4_mujoco.mujoco_robot import BaseController, MujocoRobot  # noqa: F401
 from stretch4_mujoco.mujoco_server_sensor_manager import MujocoServerSensorManagerThreaded
-from stretch4_mujoco.multi_robot import RobotPose, build_multi_robot_model, robot_name_prefix
+from stretch4_mujoco.multi_robot import (
+    RobotPose,
+    build_multi_robot_model,
+    count_robots,
+    robot_name_prefix,
+)
 from stretch4_mujoco.shared_camera_frames import SharedCameraFrameReader, SharedCameraFrameWriter
 import stretch4_mujoco.utils as utils
 from stretch4_mujoco.utils import FpsCounter, change_start_pose
@@ -52,6 +57,16 @@ class MujocoServerProxies:
     _camera_frame_writer: SharedCameraFrameWriter | None = field(default=None, repr=False)
     _camera_frame_reader: SharedCameraFrameReader | None = field(default=None, repr=False)
 
+    _requests: "DictProxy[str, bool] | None" = None
+    """Which kinds of data (`DATA_KINDS`) a client has asked this robot for.
+
+    The sim process only renders cameras and casts sensor rays for a robot once
+    its client first pulls them. None means everything is requested."""
+
+    DATA_KINDS = ("cameras", "sensors", "lidar")
+    """The kinds of data rendered on request: camera frames, sensor readings
+    (IMU, line sensors, base lidar ranges), and 3D lidar point clouds."""
+
     def __setattr__(self, name: str, value) -> None:
         try:
             super().__setattr__(name, value)
@@ -70,6 +85,35 @@ class MujocoServerProxies:
         state["_camera_frame_writer"] = None
         state["_camera_frame_reader"] = None
         return state
+
+    def request(self, kind: str) -> None:
+        """
+        Ask the sim process to start producing one kind of data for this robot.
+
+        Args:
+            kind: One of `DATA_KINDS`.
+
+        Returns:
+            None.
+        """
+        if kind not in self.DATA_KINDS:
+            raise ValueError(f"Unknown data kind {kind!r}; expected one of {self.DATA_KINDS}.")
+        if self._requests is not None:
+            self._requests[kind] = True
+
+    def is_requested(self, kind: str) -> bool:
+        """
+        Whether a client has asked for one kind of data for this robot.
+
+        Args:
+            kind: One of `DATA_KINDS`.
+
+        Returns:
+            True once requested, and always if these proxies track no requests.
+        """
+        if self._requests is None:
+            return True
+        return bool(self._requests.get(kind, False))
 
     def get_status(self) -> StatusStretchJoints:
         return self._status["val"]
@@ -166,6 +210,7 @@ class MujocoServerProxies:
             _sensors=manager.dict({"val": StatusStretchSensors.default()}),
             _joint_limits=manager.dict({"val": {}}),
             _lidar_lidar_points=manager.dict({"val": {}}),
+            _requests=manager.dict({kind: False for kind in MujocoServerProxies.DATA_KINDS}),
         )
 
 
@@ -271,20 +316,16 @@ class MujocoServer:
             additional_robot_poses: Spawn poses of further robots to attach to the
                 scene, see `build_multi_robot_model()`. Needs `scene_xml_path`
                 rather than a prebuilt `model`.
-            additional_robot_proxies: One proxies object per additional robot, for
-                its `StretchMujocoSimulator` handle to talk to it through.
+            additional_robot_proxies: One proxies object per robot after robot 0,
+                for its `StretchMujocoSimulator` handle to talk to it through:
+                one per pose, or one per extra robot already in a prebuilt
+                `model` (see `count_robots()`).
         """
         additional_robot_poses = additional_robot_poses or []
         additional_robot_proxies = additional_robot_proxies or []
 
         if model is not None and scene_xml_path is not None:
             raise ValueError("You should not provide both a model and a scene_xml_path. Please provide only one.")
-
-        if len(additional_robot_poses) != len(additional_robot_proxies):
-            raise ValueError(
-                f"Got {len(additional_robot_poses)} additional robot poses but "
-                f"{len(additional_robot_proxies)} additional robot proxies."
-            )
 
         if additional_robot_poses and model is not None:
             raise ValueError(
@@ -301,6 +342,13 @@ class MujocoServer:
                 model = build_multi_robot_model(scene_xml_path, additional_robot_poses)
             else:
                 model = MjModel.from_xml_path(scene_xml_path)
+
+        # A prebuilt model may already hold several robots, see `count_robots()`.
+        if count_robots(model) != 1 + len(additional_robot_proxies):
+            raise ValueError(
+                f"The model has {count_robots(model)} robot(s), but proxies were given for "
+                f"{1 + len(additional_robot_proxies)}."
+            )
 
         change_start_pose(model, name="stretch4", translation=start_translation, rotation_quat=start_rotation_quat)
 
@@ -593,7 +641,8 @@ class MujocoServer:
             self.sensor_manager.sensors_thread.join()
 
         self.camera_manager.close()
-        self.data_proxies.close_camera_frames()
+        for robot in self.robots:
+            robot.data_proxies.close_camera_frames()
 
     def _run_ui_simulation(self, show_viewer_ui: bool) -> None:
         """

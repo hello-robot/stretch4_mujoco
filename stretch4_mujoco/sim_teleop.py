@@ -1171,6 +1171,29 @@ class GamepadTeleop:
         return self.gamepad_controller
 
 
+ACTIVE_ROBOT_EYES = (0.10, 0.90, 0.35)
+"""Eye colour `highlight_active_robot()` gives the robot being driven."""
+
+
+def highlight_active_robot(robots: list[StretchMujocoSimulator], active: int) -> None:
+    """
+    Light the eyes of the robot being driven green, and the others their default violet.
+
+    Pass it, wrapped, as a teleop's `on_robot_switched` so the viewer shows which
+    robot has control. Robots without eye LEDs (Stretch 3) are skipped.
+
+    Args:
+        robots: Every robot the teleop switches between.
+        active: The position of the driven robot in `robots`.
+
+    Returns:
+        None.
+    """
+    for position, robot in enumerate(robots):
+        if hasattr(robot, "set_led_ring"):
+            robot.set_led_ring(ACTIVE_ROBOT_EYES if position == active else None)
+
+
 def _robot_list(
     sim: StretchMujocoSimulator, robots: list[StretchMujocoSimulator] | None
 ) -> tuple[list[StretchMujocoSimulator], int]:

@@ -12,45 +12,41 @@ from stretch4_mujoco import config, utils
 from stretch4_mujoco.enums.stretch_cameras import StretchCameras
 from stretch4_mujoco.datamodels.status_stretch_camera import StatusStretchCameras
 from stretch4_mujoco.fisheye_renderer import FisheyeRenderer
+from stretch4_mujoco.multi_robot import robot_name_prefix
 from stretch4_mujoco.utils import FpsCounter, release_gl_context, switch_to_glfw_renderer
 
 if TYPE_CHECKING:
     from stretch4_mujoco.mujoco_server import MujocoServer
 
 
-class MujocoServerCameraManagerSync:
+class RobotCameraRenderers:
     """
-    Handles rendering scene cameras to a buffer.
+    The renderers for one robot's cameras, and the frames they last drew.
 
-    Call `pull_camera_data_at_camera_rate()` from the UI thread and the cameras will be rendered at the specified `camera_hz`.
+    Created by a camera manager the first time the robot's camera data is
+    requested, on the thread that renders it.
     """
 
     def __init__(
-        self, camera_hz: float, cameras_to_use: list[StretchCameras], mujoco_server: "MujocoServer"
+        self,
+        manager: "MujocoServerCameraManagerSync",
+        prefix: str,
+        cameras_to_use: list[StretchCameras],
     ) -> None:
         """
-        Create a renderer for each camera.
+        Configure the robot's cameras in the model and create a renderer for each.
 
         Args:
-            camera_hz: Rate to render the cameras at.
+            manager: The camera manager rendering this robot, whose lock guards mjdata.
+            prefix: The robot's element-name prefix, see `robot_name_prefix()`.
             cameras_to_use: Cameras to create renderers for.
-            mujoco_server: The server whose model and data are rendered.
         """
-
-        self.mujoco_server = mujoco_server
-
-        self.camera_rate = 1 / camera_hz  # Hz to seconds
+        self.manager = manager
+        self.mujoco_server = manager.mujoco_server
+        self.prefix = prefix
 
         self.camera_renderers: dict[StretchCameras, mujoco.Renderer] = {}
         self.fisheye_renderers: dict[StretchCameras, FisheyeRenderer] = {}
-
-        self._set_camera_properties_and_create_renderers_in_mujoco(set(cameras_to_use))
-
-        self.camera_fps_counter = FpsCounter()
-
-        self.time_start = time.perf_counter()
-
-        self.camera_lock = threading.Lock()
 
         self.camera_last_render_time: dict[StretchCameras, float] = {}
         self.cached_camera_data: dict[StretchCameras, np.ndarray] = {}
@@ -63,48 +59,45 @@ class MujocoServerCameraManagerSync:
         older still. Anything measuring motion needs the time the light was
         captured, not the time the envelope was posted."""
 
-    def close(self):
+        self._set_camera_properties_and_create_renderers_in_mujoco(set(cameras_to_use))
+
+    def camera_name(self, camera: StretchCameras) -> str:
         """
-        Clean up renderer resources
+        Name of one of this robot's cameras in the model.
+
+        Args:
+            camera: The camera.
+
+        Returns:
+            The camera's MJCF name with the robot's prefix.
+        """
+        return self.prefix + camera.camera_name_in_mjcf
+
+    def close(self) -> None:
+        """
+        Clean up renderer resources.
+
+        Returns:
+            None.
         """
         for renderer in self.camera_renderers.values():
             renderer.close()
 
-    def is_ready_to_pull_camera_data(self, is_sleep_until_ready: bool = False):
+    def render_due_cameras(self, fps: float) -> StatusStretchCameras:
         """
-        Checks to see if a duration of time has passed since the last call
-        to this function to render camera at the specified `self.camera_rate`.
-        """
-        elapsed = time.perf_counter() - self.time_start
-        if elapsed < self.camera_rate:
-            # If we're not ready to render camera, don't render:
-            if not is_sleep_until_ready:
-                return False
-            # sleep until ready:
-            time.sleep(self.camera_rate - elapsed)
+        Render each camera whose own rate has come round, and batch every camera's latest frame.
 
-        self.time_start = time.perf_counter()
-        return True
+        Per-camera rates: e.g. the center camera runs at 10 Hz and the left/right
+        nav cameras at 30 Hz; a camera that is not due is served from its cache.
 
-    def pull_camera_data_at_camera_rate(self, is_sleep_until_ready: bool):
-        """
-        Call this on the UI thread to render camera data.
-        """
+        Args:
+            fps: The batch rate to report in the result.
 
-        if not self.is_ready_to_pull_camera_data(is_sleep_until_ready):
-            return
-
-        self._pull_camera_data()
-
-        self.camera_fps_counter.tick()
-
-    def _pull_camera_data(self):
-        """
-        Render a scene at each camera using the simulator and populate the imagery dictionary with the raw image pixels and camera params.
-        Per-camera rates: Center camera runs at 10 Hz; Left/Right nav cameras run at 30 Hz.
+        Returns:
+            The batch, stamped with when each frame was drawn.
         """
         new_imagery = StatusStretchCameras.default()
-        new_imagery.fps = self.camera_fps_counter.fps
+        new_imagery.fps = fps
 
         now = time.perf_counter()
         for camera, renderer in self.camera_renderers.items():
@@ -120,10 +113,10 @@ class MujocoServerCameraManagerSync:
             if data is not None:
                 new_imagery.set_camera_data(camera, data)
 
-        self._stamp_times(new_imagery)
-        self.mujoco_server.data_proxies.set_cameras(new_imagery)
+        self.stamp_times(new_imagery)
+        return new_imagery
 
-    def _stamp_times(self, imagery: StatusStretchCameras) -> None:
+    def stamp_times(self, imagery: StatusStretchCameras) -> None:
         """Record when each camera in `imagery` was actually rendered.
 
         `imagery.time` becomes the newest of those, so it still advances once
@@ -211,17 +204,17 @@ class MujocoServerCameraManagerSync:
 
         fisheye_renderer = self.fisheye_renderers.get(camera)
         if fisheye_renderer is not None:
-            with self.camera_lock:
+            with self.manager.camera_lock:
                 self.camera_render_sim_time[camera] = self.mujoco_server.mjdata.time
                 fisheye_renderer.update_scene(
-                    renderer, self.mujoco_server.mjdata, camera.camera_name_in_mjcf
+                    renderer, self.mujoco_server.mjdata, self.camera_name(camera)
                 )
             fisheye_renderer.render_views(renderer)
             return (camera, fisheye_renderer.project())
 
-        with self.camera_lock:
+        with self.manager.camera_lock:
             self.camera_render_sim_time[camera] = self.mujoco_server.mjdata.time
-            renderer.update_scene(data=self.mujoco_server.mjdata, camera=camera.camera_name_in_mjcf)
+            renderer.update_scene(data=self.mujoco_server.mjdata, camera=self.camera_name(camera))
 
         render = renderer.render()
 
@@ -259,7 +252,7 @@ class MujocoServerCameraManagerSync:
         """
         Get camera parameters
         """
-        cam = self.mujoco_server.mjmodel.camera(camera.camera_name_in_mjcf)
+        cam = self.mujoco_server.mjmodel.camera(self.camera_name(camera))
         d = {
             "f": self.mujoco_server.mjmodel.cam_intrinsic[cam.id][:2],
             "p": self.mujoco_server.mjmodel.cam_intrinsic[cam.id][2:],
@@ -280,7 +273,7 @@ class MujocoServerCameraManagerSync:
             fovy: float, vertical field of view in degrees
             res: tuple, size of the camera Image
         """
-        cam = self.mujoco_server.mjmodel.camera(camera.camera_name_in_mjcf)
+        cam = self.mujoco_server.mjmodel.camera(self.camera_name(camera))
 
         settings = camera.initial_camera_settings
 
@@ -319,6 +312,173 @@ Initializing camera {camera.name}:
             self._add_camera_renderer(camera)
 
 
+
+
+class MujocoServerCameraManagerSync:
+    """
+    Handles rendering scene cameras to a buffer, for every robot that asks.
+
+    Call `pull_camera_data_at_camera_rate()` from the UI thread and the cameras will be rendered at the specified `camera_hz`.
+
+    A robot's cameras are only rendered once its client has pulled camera data,
+    see `MujocoServerProxies.request()`. Their renderers are created then too,
+    on the rendering thread, unless `create_renderers_for_all_robots()` created
+    them up front -- which a viewer needs, see there.
+    """
+
+    def __init__(
+        self, camera_hz: float, cameras_to_use: list[StretchCameras], mujoco_server: "MujocoServer"
+    ) -> None:
+        """
+        Set up the camera rate. No renderer is created until a robot requests cameras.
+
+        Args:
+            camera_hz: Rate to render the cameras at.
+            cameras_to_use: The cameras to render for each robot.
+            mujoco_server: The server whose model and data are rendered.
+        """
+
+        self.mujoco_server = mujoco_server
+
+        self.camera_rate = 1 / camera_hz  # Hz to seconds
+
+        self.cameras_to_use = list(cameras_to_use)
+
+        self.robot_cameras: dict[int, RobotCameraRenderers] = {}
+        """Each robot's renderers, keyed by robot index, once it has requested cameras."""
+
+        self._requested_robots: set[int] = set()
+
+        self.camera_fps_counter = FpsCounter()
+
+        self.time_start = time.perf_counter()
+
+        self.camera_lock = threading.Lock()
+
+    def close(self):
+        """
+        Clean up renderer resources
+        """
+        for robot_cameras in self.robot_cameras.values():
+            robot_cameras.close()
+
+    def get_robot_cameras(self, index: int) -> RobotCameraRenderers:
+        """
+        Get one robot's renderers, creating them on this thread the first time.
+
+        Args:
+            index: The robot index.
+
+        Returns:
+            The robot's renderers.
+        """
+        if index not in self.robot_cameras:
+            # Configuring the cameras writes to the model, and the physics may
+            # already be running, so hold the lock that guards it.
+            with self.camera_lock:
+                robot_cameras = RobotCameraRenderers(
+                    self, robot_name_prefix(index), self.cameras_to_use
+                )
+            self._on_renderers_created(robot_cameras)
+            self.robot_cameras[index] = robot_cameras
+        return self.robot_cameras[index]
+
+    def create_renderers_for_all_robots(self) -> None:
+        """
+        Create every robot's renderers now, before a Mujoco viewer is launched.
+
+        Once the viewer's GLFW window exists, no new EGL context in this process
+        can be made current ("Failed to make the EGL context current"), while
+        contexts created before it keep working. So under a viewer the renderers
+        cannot wait for a robot's first camera request. Only creating them is
+        brought forward: a robot's cameras are still not rendered until its
+        camera data is requested.
+
+        Returns:
+            None.
+        """
+        for robot in self.mujoco_server.robots:
+            self.get_robot_cameras(robot.index)
+
+    def _on_renderers_created(self, robot_cameras: RobotCameraRenderers) -> None:
+        """
+        Hook for subclasses to prepare a robot's new renderers before they are used.
+
+        Args:
+            robot_cameras: The renderers just created.
+
+        Returns:
+            None.
+        """
+
+    def _requested_robot_indices(self) -> list[int]:
+        """
+        The robots whose client has asked for camera data.
+
+        A request is never withdrawn, so once seen it is remembered rather than
+        read from the Manager again.
+
+        Returns:
+            The robot indices, in order.
+        """
+        for robot in getattr(self.mujoco_server, "robots", []):
+            if robot.index not in self._requested_robots and robot.data_proxies.is_requested("cameras"):
+                self._requested_robots.add(robot.index)
+        return sorted(self._requested_robots)
+
+    def _publish(self, index: int, imagery: StatusStretchCameras) -> None:
+        """
+        Publish one robot's batch of frames to its proxies.
+
+        Args:
+            index: The robot index.
+            imagery: The batch.
+
+        Returns:
+            None.
+        """
+        self.mujoco_server.robots[index].data_proxies.set_cameras(imagery)
+
+    def is_ready_to_pull_camera_data(self, is_sleep_until_ready: bool = False):
+        """
+        Checks to see if a duration of time has passed since the last call
+        to this function to render camera at the specified `self.camera_rate`.
+        """
+        elapsed = time.perf_counter() - self.time_start
+        if elapsed < self.camera_rate:
+            # If we're not ready to render camera, don't render:
+            if not is_sleep_until_ready:
+                return False
+            # sleep until ready:
+            time.sleep(self.camera_rate - elapsed)
+
+        self.time_start = time.perf_counter()
+        return True
+
+    def pull_camera_data_at_camera_rate(self, is_sleep_until_ready: bool):
+        """
+        Call this on the UI thread to render camera data.
+        """
+
+        if not self.is_ready_to_pull_camera_data(is_sleep_until_ready):
+            return
+
+        self._pull_camera_data()
+
+        self.camera_fps_counter.tick()
+
+    def _pull_camera_data(self) -> None:
+        """
+        Render each requesting robot's due cameras and publish its batch.
+
+        Returns:
+            None.
+        """
+        for index in self._requested_robot_indices():
+            robot_cameras = self.get_robot_cameras(index)
+            self._publish(index, robot_cameras.render_due_cameras(self.camera_fps_counter.fps))
+
+
 class MujocoServerCameraManagerThreaded(MujocoServerCameraManagerSync):
     """
     Starts a camera loop on init to pull camera data using threading.
@@ -354,13 +514,6 @@ class MujocoServerCameraManagerThreaded(MujocoServerCameraManagerSync):
         ever current on."""
 
         if use_threadpool_executor:
-            # Creating the renderers left the last one's context current on
-            # this thread, which stops a pool thread from taking it. Only done
-            # here: releasing on the passive viewer's UI thread stops its next
-            # render from making the context current again.
-            for renderer in self.camera_renderers.values():
-                release_gl_context(renderer)
-
             if platform.system() == "Darwin":
                 self.cameras_rendering_thread_pool = ThreadPoolExecutor(
                     max_workers=len(cameras_to_use) if cameras_to_use else 1
@@ -375,6 +528,25 @@ class MujocoServerCameraManagerThreaded(MujocoServerCameraManagerSync):
         if use_camera_thread:
             self.cameras_thread = threading.Thread(target=self._camera_loop, daemon=True)
             self.cameras_thread.start()
+
+    def _on_renderers_created(self, robot_cameras: RobotCameraRenderers) -> None:
+        """
+        Release the new renderers' GL contexts, so the pool's threads can take them.
+
+        Creating the renderers left the last one's context current on this
+        thread, which stops a pool thread from taking it. Only done with the
+        pool: releasing on the passive viewer's UI thread stops its next render
+        from making the context current again.
+
+        Args:
+            robot_cameras: The renderers just created.
+
+        Returns:
+            None.
+        """
+        if self.use_threadpool_executor:
+            for renderer in robot_cameras.camera_renderers.values():
+                release_gl_context(renderer)
 
     def pull_camera_data_at_camera_rate(self, is_sleep_until_ready: bool):
         """
@@ -417,9 +589,11 @@ class MujocoServerCameraManagerThreaded(MujocoServerCameraManagerSync):
 
             self.camera_fps_counter.tick()
 
-    def _render_cameras_threadpool(self) -> list[tuple[StretchCameras, np.ndarray]]:
+    def _render_cameras_threadpool(
+        self, robot_cameras: RobotCameraRenderers
+    ) -> list[tuple[StretchCameras, np.ndarray]]:
         """
-        Render every camera on the thread pool, falling back to one at a time.
+        Render every one of a robot's cameras on the thread pool, falling back to one at a time.
 
         If a camera fails to render while others render alongside it, the pool
         is replaced by a single thread, `is_rendering_sequentially` is set, and
@@ -428,12 +602,17 @@ class MujocoServerCameraManagerThreaded(MujocoServerCameraManagerSync):
         raising cannot be caught here; on one of those, call
         `_render_cameras_sequentially()` before rendering.
 
+        Args:
+            robot_cameras: The robot whose cameras to render.
+
         Returns:
             Each camera paired with its rendered image.
         """
         futures = [
-            self.cameras_rendering_thread_pool.submit(self._render_camera_on_worker, renderer, camera)
-            for (camera, renderer) in self.camera_renderers.items()
+            self.cameras_rendering_thread_pool.submit(
+                self._render_camera_on_worker, robot_cameras, renderer, camera
+            )
+            for (camera, renderer) in robot_cameras.camera_renderers.items()
         ]
         try:
             return [future.result() for future in as_completed(futures)]
@@ -448,7 +627,7 @@ class MujocoServerCameraManagerThreaded(MujocoServerCameraManagerSync):
                 fg="yellow",
             )
             self._render_cameras_sequentially()
-            return self._render_cameras_threadpool()
+            return self._render_cameras_threadpool(robot_cameras)
 
     def _render_cameras_sequentially(self) -> None:
         """
@@ -462,7 +641,10 @@ class MujocoServerCameraManagerThreaded(MujocoServerCameraManagerSync):
         self.is_rendering_sequentially = True
 
     def _render_camera_on_worker(
-        self, renderer: mujoco.Renderer, camera: StretchCameras
+        self,
+        robot_cameras: RobotCameraRenderers,
+        renderer: mujoco.Renderer,
+        camera: StretchCameras,
     ) -> tuple[StretchCameras, np.ndarray]:
         """
         Render one camera on a pool thread and release its GL context.
@@ -471,6 +653,7 @@ class MujocoServerCameraManagerThreaded(MujocoServerCameraManagerSync):
         not stay current on the thread that last rendered it.
 
         Args:
+            robot_cameras: The robot the camera belongs to.
             renderer: The renderer created for this camera.
             camera: The camera to render.
 
@@ -478,26 +661,24 @@ class MujocoServerCameraManagerThreaded(MujocoServerCameraManagerSync):
             The camera and its rendered image.
         """
         try:
-            return self._render_camera(renderer, camera)
+            return robot_cameras._render_camera(renderer, camera)
         finally:
             release_gl_context(renderer)
 
-    def _pull_camera_data_threadpool(self):
+    def _pull_camera_data_threadpool(self) -> None:
         """
-        Uses a ThreadPoolExecutor to render a scene at each camera using the simulator and populate the imagery dictionary with the raw image pixels and camera params.
+        Render every camera of each requesting robot on the ThreadPoolExecutor, and publish each robot's batch.
+
+        Returns:
+            None.
         """
-        new_imagery = StatusStretchCameras.default()
-        new_imagery.fps = self.camera_fps_counter.fps
+        for index in self._requested_robot_indices():
+            robot_cameras = self.get_robot_cameras(index)
 
-        # This is a bit hard to read, so here's an explanation,
-        # we're using self.imagery_thread_pool, which is a ThreadPoolExecutor to handle calling self._render_camera off the UI thread.
-        # the parameters for self._render_camera are being fetched from self.camera_renderers and passed along the call:
-        for (camera, render) in self._render_cameras_threadpool():
-            new_imagery.set_camera_data(camera, render)
+            new_imagery = StatusStretchCameras.default()
+            new_imagery.fps = self.camera_fps_counter.fps
+            for (camera, render) in self._render_cameras_threadpool(robot_cameras):
+                new_imagery.set_camera_data(camera, render)
 
-        self._stamp_times(new_imagery)
-
-        # new_imagery.cam_gripper_K = self.get_camera_params(StretchCameras.cam_gripper_rgb)
-        # new_imagery.cam_d435i_K = self.get_camera_params(StretchCameras.cam_d435i_rgb)
-
-        self.mujoco_server.data_proxies.set_cameras(new_imagery)
+            robot_cameras.stamp_times(new_imagery)
+            self._publish(index, new_imagery)

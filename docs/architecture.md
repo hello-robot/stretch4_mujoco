@@ -167,10 +167,23 @@ robot_2.lift.move_to(0.8)
 
 Every handle has the same joint, base, keyframe, status and LED API as `sim`. Some things to know:
 
-- The extra robots are attached to the scene XML when the simulator starts, so they cannot be combined with a prebuilt `model`. The scene needs a `floor` geom for their omniwheels to drive on.
+- The extra robots are attached to the scene XML when the simulator starts, so `additional_robot_poses` cannot be combined with a prebuilt `model`. The scene needs a `floor` geom for their omniwheels to drive on.
+- A prebuilt `model` can hold several robots instead: build it with `multi_robot.attach_robot()` (or `build_multi_robot_model()`), and `Stretch4MujocoSimulator(model=model)` gives each robot a handle. [molmo_environment.py](../examples/molmo_environment.py) does this with `--num_robots`.
 - Robot 0 keeps its plain element names. Robot `i` has its names prefixed with `robot{i}/` (e.g. `robot1/lift`, `robot1/stretch4`), which is what to pass to `viewer_track_body`, for example.
-- Cameras, lidar and the other sensors are only simulated for robot 0. On the other handles, `pull_camera_data()`, `pull_sensor_data()`, `pull_lidar_points()` and `pull_line_sensor_points()` raise `NotImplementedError`.
+- Each robot has its own keyframes: `home` and `stow` for robot 0, `robot1/home` and `robot1/stow` for robot 1, and so on. `home()` and `stow()` on a handle use its robot's own.
 - `start()` homes every robot. `stop()` on any handle stops the whole simulation.
+
+### Cameras and sensors are rendered on demand
+
+Each robot's cameras, sensors and lidar are only rendered once that robot's data is first pulled, so a robot nobody looks at costs nothing to render:
+
+| Pulled with | Starts |
+|---|---|
+| `pull_camera_data()` | rendering the robot's `cameras_to_use` |
+| `pull_sensor_data()`, `pull_line_sensor_points()` | reading the IMU sensors and ray casting the line sensors and base lidar |
+| `pull_lidar_points()` | ray casting the two 3D lidars (the most expensive, ~50ms a scan) |
+
+The first pull of each kind blocks until the simulator has produced that data once, so it never returns an empty frame. After that, rendering carries on at its usual rate for the rest of the run, and every pull returns at once. This applies to robot 0 too: `start()` no longer waits for a camera frame.
 
 See [dual_robot.py](../examples/dual_robot.py) for two robots at a table, teleoperated one at a time: Tab switches robots with `--keyboard`, and RT + D-pad right with `--gamepad`. `KeyboardTeleop` and `GamepadTeleop` take a `robots` list for this.
 

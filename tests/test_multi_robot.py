@@ -18,8 +18,14 @@ from stretch4_mujoco.datamodels.status_command import (
     CommandBaseVelocity,
     CommandKeyframe,
 )
+from stretch4_mujoco.enums.stretch_cameras import StretchCameras
 from stretch4_mujoco.mujoco_server import MujocoServer, MujocoServerProxies
-from stretch4_mujoco.multi_robot import RobotPose, robot_name_prefix
+from stretch4_mujoco.multi_robot import (
+    RobotPose,
+    build_multi_robot_model,
+    count_robots,
+    robot_name_prefix,
+)
 from stretch4_mujoco.stretch4_mujoco_simulator import Stretch4MujocoSimulator
 
 ROBOT_1_POSE = RobotPose(translation=[1.2, 0.6, 0.0])
@@ -138,8 +144,27 @@ def test_joint_commands_move_only_their_robot(server: MujocoServer):
     assert status_0.lift.pos == pytest.approx(lift_0, abs=0.005)
 
 
+def test_each_robot_has_its_own_keyframes(server: MujocoServer):
+    """Attached robots bring their own, namespaced keyframes, and nothing else."""
+    model = server.mjmodel
+    assert sorted(model.key(i).name for i in range(model.nkey)) == [
+        "home",
+        "robot1/home",
+        "robot1/stow",
+        "stow",
+    ]
+    robot_0, robot_1 = server.robots
+    for name in ("home", "stow"):
+        assert robot_1._keyframe_targets(name) == pytest.approx(
+            {
+                actuator_id + model.nu // 2: target
+                for actuator_id, target in robot_0._keyframe_targets(name).items()
+            }
+        )
+
+
 def test_keyframe_homes_only_its_robot(server: MujocoServer):
-    """Robot 1 reads the home pose off robot 0's keyframe columns."""
+    """Robot 1's home keyframe poses robot 1 and leaves robot 0 alone."""
     robot_0, robot_1 = server.robots
     home = server.mjmodel.keyframe("home").ctrl
     lift_home = float(home[server.mjmodel.actuator("lift").id])
@@ -240,7 +265,7 @@ def test_additional_robots_need_a_scene_xml():
 def test_get_robot_controls_each_robot_through_the_client():
     """`sim.get_robot(1)` is a full simulator handle for the second robot."""
     sim = Stretch4MujocoSimulator(
-        cameras_to_use=[],
+        cameras_to_use=[StretchCameras.cam_gripper_se4_left_rgb],
         additional_robot_poses=[ROBOT_1_POSE],
     )
     sim.start(headless=True)
@@ -274,13 +299,59 @@ def test_get_robot_controls_each_robot_through_the_client():
         assert robot_2.get_base_pose()[0] == pytest.approx(x_2 + 0.2, abs=0.02)
         assert robot_1.get_base_pose()[:2] == pytest.approx((x_1, y_1), abs=0.005)
 
-        with pytest.raises(NotImplementedError):
-            robot_2.pull_camera_data()
-        with pytest.raises(NotImplementedError):
-            robot_2.pull_lidar_points()
         with pytest.raises(RuntimeError):
             robot_2.start()
         assert robot_2.is_running()
     finally:
         sim.stop()
     assert not robot_2.is_running()
+
+
+@pytest.mark.requires_gl
+def test_each_robot_renders_its_own_data_only_once_pulled():
+    """Nothing is rendered for a robot until its data is pulled, and then it is its own."""
+    camera = StretchCameras.cam_gripper_se4_left_rgb
+    sim = Stretch4MujocoSimulator(cameras_to_use=[camera], additional_robot_poses=[ROBOT_1_POSE])
+    sim.start(headless=True)
+    try:
+        robot_1, robot_2 = sim, sim.get_robot(1)
+        # Give the sim time to have rendered something, had anything asked.
+        robot_1.wait_command(timeout=1.0)
+        for robot in (robot_1, robot_2):
+            assert robot.data_proxies.get_cameras().time == 0
+            assert robot.data_proxies.get_sensors().time == 0
+            assert robot.data_proxies.get_lidar_points() == {}
+
+        frame_2 = robot_2.pull_camera_data().get_camera_data(camera)
+        assert robot_1.data_proxies.get_cameras().time == 0
+
+        frame_1 = robot_1.pull_camera_data().get_camera_data(camera)
+        assert frame_1.shape == frame_2.shape
+        assert np.abs(frame_1.astype(float) - frame_2.astype(float)).mean() > 1.0
+
+        assert robot_2.pull_sensor_data().time > 0
+        assert robot_1.data_proxies.get_sensors().time == 0
+        assert len(robot_2.pull_line_sensor_points()) == 6
+
+        lidar_2 = robot_2.pull_lidar_points()
+        assert robot_1.data_proxies.get_lidar_points() == {}
+        assert len(lidar_2["left"]) > 1000 and len(lidar_2["right"]) > 1000
+        # Expressed in robot 2's own base frame, so the cloud surrounds the origin
+        # rather than robot 2's spot in the world.
+        centroid = np.concatenate([lidar_2["left"], lidar_2["right"]]).mean(axis=0)
+        assert np.linalg.norm(centroid[:2]) < np.linalg.norm(ROBOT_1_POSE.translation[:2])
+    finally:
+        sim.stop()
+
+
+def test_prebuilt_multi_robot_model_gets_a_handle_per_robot():
+    """A model that already holds several robots gets a handle for each."""
+    model = build_multi_robot_model(
+        Stretch4MujocoSimulator.get_scene_xml_path(), [ROBOT_1_POSE, RobotPose([1.2, -0.6, 0.0])]
+    )
+    assert count_robots(model) == 3
+    sim = Stretch4MujocoSimulator(model=model)
+    assert sim.num_robots == 3
+    assert sim.get_robot(2).robot_index == 2
+    with pytest.raises(ValueError):
+        Stretch4MujocoSimulator(model=model, additional_robot_poses=[ROBOT_1_POSE])

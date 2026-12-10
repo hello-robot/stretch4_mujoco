@@ -36,7 +36,18 @@ class MujocoServerPassive(MujocoServer):
         show_viewer_ui: bool,
         camera_hz: float,
         cameras_to_use: list[StretchCameras],
-    ):
+    ) -> None:
+        """
+        Set up camera rendering on the UI thread, then run the passive viewer.
+
+        Args:
+            show_viewer_ui: Whether to show the viewer's side panels.
+            camera_hz: Rate to render the cameras at.
+            cameras_to_use: The cameras to render for each robot.
+
+        Returns:
+            None.
+        """
         # We're using the passive viewer, and have access to the UI thread. We can manage camera rendering on the UI thread:
         self.set_camera_manager(
             use_camera_thread=False,
@@ -44,6 +55,8 @@ class MujocoServerPassive(MujocoServer):
             camera_hz=camera_hz,
             cameras_to_use=cameras_to_use,
         )
+        # Must happen before the viewer opens its window, see there.
+        self.camera_manager.create_renderers_for_all_robots()
 
         self._run_ui_simulation(show_viewer_ui)
 

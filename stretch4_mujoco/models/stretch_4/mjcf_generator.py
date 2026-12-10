@@ -58,10 +58,20 @@ PARALLEL_GRIPPER_SCREW_MATERIAL = {
 STANDARD_GRIPPER_TAG_HOLDER_RGBA = "0.9 0.9 0.88 1"
 
 
-def generate_mjcf(urdf_path: str, out_mjcf_path: str=None):
+def generate_mjcf(urdf_path: str, out_mjcf_path: str | None = None) -> None:
     """
-    Generates a Stretch 4 MJCF from the provided URDF using urdf2mjcf and programmatic DOM manipulations.
-    Note, this function only works for stretch 4 urdf -> mjcf, and is based on a manual process that used to happen to convert a URDF to an mjcf.
+    Generate a Stretch 4 MJCF from a URDF using urdf2mjcf and programmatic DOM edits.
+
+    Only works for Stretch 4 URDFs, and is based on a manual process that used to
+    convert the URDF to an MJCF by hand. Also writes the contact, actuator/sensor
+    and texture files the generated model includes, next to `out_mjcf_path`.
+
+    Args:
+        urdf_path: The Stretch 4 URDF to convert.
+        out_mjcf_path: Where to write the MJCF.
+
+    Returns:
+        None.
     """
     
     print(f"Generating mjcf from {urdf_path}")
@@ -287,8 +297,9 @@ def generate_mjcf(urdf_path: str, out_mjcf_path: str=None):
                 p.remove(old_laser)
 
         laser = ET.SubElement(base_body, "body", name="laser", pos="0.0 0.0 0.2", quat="0 0 0 1")
-        rep = ET.SubElement(laser, "replicate", count="360", euler="0 0 0.0174533")
-        ET.SubElement(rep, "site", name="lidar", zaxis="1 0 0")
+        for i in range(360):
+            frame = ET.SubElement(laser, "frame", euler=f"0 0 {i * 0.0174533:.7f}")
+            ET.SubElement(frame, "site", name=f"lidar{i:03d}", zaxis="1 0 0")
 
     # 6b. Line sensors are ray cast from a site at each emitter. The site keeps
     # its link's axes: x along the boresight, pitched down, and y across the fan.

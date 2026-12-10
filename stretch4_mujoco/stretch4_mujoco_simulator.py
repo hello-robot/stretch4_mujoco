@@ -13,7 +13,7 @@ from stretch4_mujoco.enums.actuators import Actuators
 from stretch4_mujoco.enums.led_ring import LED_RING_DEFAULT_RGBA, LedRingAnimation
 from stretch4_mujoco.enums.stretch_cameras import StretchCameras
 from stretch4_mujoco.mujoco_server import MujocoServerProxies
-from stretch4_mujoco.multi_robot import RobotPose
+from stretch4_mujoco.multi_robot import RobotPose, count_robots
 from stretch4_mujoco.stretch_mujoco_simulator import StretchMujocoSimulator
 from stretch4_mujoco.utils import block_until_check_succeeds, require_connection
 
@@ -70,7 +70,10 @@ class Stretch4MujocoSimulator(StretchMujocoSimulator):
             additional_robot_poses: Spawn poses of further robots to add to the
                 scene next to robot 0. Use `get_robot(index)` to control them;
                 robot `i` is spawned at `additional_robot_poses[i - 1]`. Needs a
-                scene XML that includes a robot, not a prebuilt `model`.
+                scene XML that includes a robot, not a prebuilt `model`. A
+                prebuilt `model` that already holds several robots (named as
+                `multi_robot.attach_robot()` names them) gets a handle for each
+                without this.
 
         Raises:
             ValueError: If `additional_robot_poses` is combined with `model`.
@@ -111,9 +114,14 @@ class Stretch4MujocoSimulator(StretchMujocoSimulator):
         # The server only loads it on `start()`.
         self.get_robot_xml_path(urdf_path=self.urdf_path)
 
+        # A prebuilt model may already hold several robots, e.g. one built with
+        # `multi_robot.attach_robot()`; each gets a handle like an attached one.
+        num_additional_robots = (
+            len(additional_robot_poses) if model is None else max(count_robots(model) - 1, 0)
+        )
         self._additional_robot_poses = additional_robot_poses
         self._additional_robot_proxies = [
-            MujocoServerProxies.default(self._manager) for _ in additional_robot_poses
+            MujocoServerProxies.default(self._manager) for _ in range(num_additional_robots)
         ]
 
         joint_positions = {
@@ -432,15 +440,16 @@ class Stretch4MujocoSimulator(StretchMujocoSimulator):
     @require_connection
     def pull_lidar_points(self) -> dict[str, np.ndarray]:
         """
-        Traces rays and computes point clouds from the simulated lidars.
+        Traces rays and computes point clouds from this robot's simulated lidars.
+
+        The lidars are only ray cast once this has been called, so the first call
+        waits for the first scan, see `_request_data()`.
 
         Returns:
-            The world-frame hit points of each lidar, keyed "left" and "right".
-
-        Raises:
-            NotImplementedError: On a handle other than robot 0's.
+            The hit points of each lidar in the robot's base frame, as (N, 3)
+            arrays keyed "left" and "right".
         """
-        self._require_robot_0("Lidar data")
+        self._request_data("lidar", lambda: bool(self.data_proxies.get_lidar_points()))
         return self.data_proxies.get_lidar_points()
 
     @require_connection
@@ -453,14 +462,13 @@ class Stretch4MujocoSimulator(StretchMujocoSimulator):
         and status codes the real robot reports, use `pull_sensor_data()` and its
         `line_sensor_ranges`/`line_sensor_codes`.
 
+        The line sensors are only ray cast once sensor data has been pulled, so
+        the first call waits for the first reading, see `_request_data()`.
+
         Returns:
             The hit points of each line sensor, keyed `sensor_0` ... `sensor_5`.
-
-        Raises:
-            NotImplementedError: On a handle other than robot 0's.
         """
-        self._require_robot_0("Line sensor data")
-        sensors = self.data_proxies.get_sensors()
+        sensors = self.pull_sensor_data()
         if sensors.line_sensor_points is None:
             return {}
 
