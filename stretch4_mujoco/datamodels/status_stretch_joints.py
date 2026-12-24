@@ -22,6 +22,7 @@ class BaseStatus:
     active_translate_x: bool = False
     active_translate_y: bool = False
     active_rotate: bool = False
+    y_vel: float = 0.0  # Lateral velocity, zero for differential-drive bases.
 
     @staticmethod
     def default():
