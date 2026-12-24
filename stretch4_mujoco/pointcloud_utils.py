@@ -10,8 +10,8 @@ def depth_to_points(depth_image, fx, fy, cx, cy):
     valid = (depth_image > 0) & np.isfinite(depth_image)
 
     z = depth_image[valid]
-    x = (xx[valid] - cy) * z / fx
-    y = (yy[valid] - cx) * z / fy
+    x = (xx[valid] - cx) * z / fx
+    y = (yy[valid] - cy) * z / fy
 
     return (x, y, z)
 
