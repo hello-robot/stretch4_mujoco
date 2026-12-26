@@ -565,10 +565,21 @@ def map_between_ranges(
 
 def get_depth_color_map(depth_image, clor_map=cv2.COLORMAP_JET):
     """
-    Get depth color map
+    Map finite depths to colors. Use color index zero for missing pixels
+    and for frames without a depth range.
     """
     depth_min = np.min(depth_image)
     depth_max = np.max(depth_image)
+    if not (np.isfinite(depth_min) and np.isfinite(depth_max)):
+        valid = np.isfinite(depth_image)
+        finite_depths = depth_image[valid]
+        if not finite_depths.size:
+            return cv2.applyColorMap(np.zeros_like(depth_image, dtype=np.uint8), clor_map)
+        depth_min, depth_max = finite_depths.min(), finite_depths.max()
+        depth_image = np.where(valid, depth_image, depth_max)
+
+    if depth_min == depth_max:
+        return cv2.applyColorMap(np.zeros_like(depth_image, dtype=np.uint8), clor_map)
 
     normalized_depth = (depth_image - depth_min) / (depth_max - depth_min)
     depth_8bit = ((1 - normalized_depth) * 255).astype(np.uint8)
