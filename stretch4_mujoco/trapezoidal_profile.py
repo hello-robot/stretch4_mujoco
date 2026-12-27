@@ -347,6 +347,7 @@ class TrapezoidalProfile:
         self.old_vel = 0.0
         self.t = 0.0
         self.target_pos = pos
+        self.target_vel = 0.0
         self.is_finished = True
 
 
