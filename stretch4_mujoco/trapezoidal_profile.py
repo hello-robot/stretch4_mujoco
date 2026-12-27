@@ -366,9 +366,9 @@ class TrapezoidalSetpointLimiter:
     def __init__(self, max_vel, max_accel, angular=None) -> None:
         max_vel = np.atleast_1d(np.asarray(max_vel, dtype=float))
         max_accel = np.atleast_1d(np.asarray(max_accel, dtype=float))
-        if max_vel.shape != max_accel.shape:
+        if max_vel.ndim != 1 or max_vel.shape != max_accel.shape:
             raise ValueError(
-                f"max_vel {max_vel.shape} and max_accel {max_accel.shape} must match."
+                f"max_vel {max_vel.shape} and max_accel {max_accel.shape} must have matching 1D shapes."
             )
 
         self._profiles = [
@@ -392,17 +392,21 @@ class TrapezoidalSetpointLimiter:
         """The setpoint as it currently stands."""
         return np.array([p.current_pos for p in self._profiles])
 
+    def _joint_vector(self, values) -> np.ndarray:
+        vector = np.atleast_1d(np.asarray(values, dtype=float))
+        if vector.shape != (len(self),):
+            raise ValueError(f"Expected shape {(len(self),)}, got {vector.shape}.")
+        return vector
+
     def reset(self, position) -> None:
         """Jump the setpoint to `position` and stop, with no ramp."""
-        for profile, value in zip(
-            self._profiles, np.atleast_1d(np.asarray(position, dtype=float)), strict=True
-        ):
+        for profile, value in zip(self._profiles, self._joint_vector(position), strict=True):
             profile.set_position(float(value))
             profile.current_vel = 0.0
 
     def step(self, target, dt: float) -> np.ndarray:
         """Advance the setpoint one control interval towards `target`."""
-        target = np.atleast_1d(np.asarray(target, dtype=float))
+        target = self._joint_vector(target)
         shaped = np.empty(len(self._profiles))
         for i, profile in enumerate(self._profiles):
             goal = float(target[i])
