@@ -221,6 +221,9 @@ class Stretch4MujocoSimulator(StretchMujocoSimulator):
         if data.cam_nav_rgb_se4_center_low_rez is not None:
             data.cam_nav_rgb_se4_center = data.cam_nav_rgb_se4_center_low_rez
             data.cam_nav_rgb_se4_center_low_rez = None
+            low_res = StretchCameras.cam_nav_rgb_se4_center_low_rez.name
+            if low_res in data.camera_times:
+                data.camera_times[StretchCameras.cam_nav_rgb_se4_center.name] = data.camera_times.pop(low_res)
         return data
 
     def is_reached_set_position(self, actuator: str | Actuators, position_tolerance: float = 0.05):
